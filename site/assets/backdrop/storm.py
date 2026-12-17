@@ -1,7 +1,7 @@
 """Draw the pi-bolt.opensec.in hero backdrop: a thunderstorm over the sea, printed in monospace glyphs.
 
 Fully procedural and original (no photograph or input image; the only input is the site's own IBM Plex Mono, OFL-1.1,
-assets/fonts/). The technique follows opensec.in/desktop's lighthouse backdrop: every cell of a monospace grid takes
+assets/fonts/). The technique follows opensec.in/arcova's lighthouse backdrop: every cell of a monospace grid takes
 a character whose ink coverage matches the scene's brightness there, each material with its own alphabet, so up close
 it reads as a memory dump and from a distance as an engraving.
 
@@ -309,7 +309,8 @@ def render(name, L, outdir, png=False):
         e = math.hypot((x - wx) / wrx, (y - wy) / wry)
         calm = 0.3 + 0.7 * smooth(0.55, 1.25, e)
         edges = smooth(f0, f1, y) * (1 - smooth(scene.hz + 40 * L["k"], H - 10, y))
-        edges *= smooth(-20, 90, x) * smooth(-20, 90, W - x)
+        if L.get("fade_x", True):  # the hero fades out at its sides; a card fills its frame (cards.py)
+            edges *= smooth(-20, 90, x) * smooth(-20, 90, W - x)
         return calm, edges
 
     HS = 8
