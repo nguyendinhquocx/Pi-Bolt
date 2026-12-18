@@ -220,7 +220,7 @@ if (Test-Path $Out) {
 	Log "the previous build is in $old"
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
-$CommonArgs = @('build', '--compile', '--no-compile-autoload-bunfig', '--no-compile-autoload-dotenv', "--target=bun-windows-x64", '--bytecode', '--format=esm')
+$CommonArgs = @('build', '--compile', '--no-compile-autoload-bunfig', '--no-compile-autoload-dotenv', "--target=bun-windows-x64", '--bytecode', '--format=esm', '--define', "PI_VERSION=\`"$Version\`"", '--define', 'PI_BUN_BINARY=true', '--define', 'PI_PLATFORM=\"win32\"')
 
 if ($Stable) {
 	$Bun = if ($env:PIBOLT_STABLE_BUN) { $env:PIBOLT_STABLE_BUN } else { 'bun' }
@@ -281,7 +281,25 @@ $vars = @{
 	BUN_JSC_aotLoopSplittingPolicy = $(if ($env:BUN_JSC_aotLoopSplittingPolicy) { $env:BUN_JSC_aotLoopSplittingPolicy } else { '5' })
 	BUN_JSC_useImmutableIntrinsics = $(if ($env:BUN_JSC_useImmutableIntrinsics) { $env:BUN_JSC_useImmutableIntrinsics } else { '1' })
 }
-if ($Jit -eq 'off') { $vars.BUN_AOT_JIT = '0' }
+# Probe the runtime before setting newer AOT JSC options so builds against older prebuilt runtimes still succeed.
+$probePrev1 = [Environment]::GetEnvironmentVariable('BUN_JSC_useAOTInlineFastPathsInHotLoops')
+$probePrev2 = [Environment]::GetEnvironmentVariable('BUN_JSC_aotColdLoopSplittingPolicy')
+[Environment]::SetEnvironmentVariable('BUN_JSC_useAOTInlineFastPathsInHotLoops', '1')
+[Environment]::SetEnvironmentVariable('BUN_JSC_aotColdLoopSplittingPolicy', '3')
+$ErrorActionPreference = 'Continue'
+& $Bun -e "1" 2>&1 | Out-Null
+$hasHotLoopOpts = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = 'Stop'
+[Environment]::SetEnvironmentVariable('BUN_JSC_useAOTInlineFastPathsInHotLoops', $probePrev1)
+[Environment]::SetEnvironmentVariable('BUN_JSC_aotColdLoopSplittingPolicy', $probePrev2)
+if ($hasHotLoopOpts) {
+	$vars.BUN_JSC_useAOTInlineFastPathsInHotLoops = $(if ($env:BUN_JSC_useAOTInlineFastPathsInHotLoops) { $env:BUN_JSC_useAOTInlineFastPathsInHotLoops } else { '1' })
+	$vars.BUN_JSC_aotColdLoopSplittingPolicy = $(if ($env:BUN_JSC_aotColdLoopSplittingPolicy) { $env:BUN_JSC_aotColdLoopSplittingPolicy } else { '3' })
+}
+if ($Jit -eq 'off') {
+	$vars.BUN_AOT_JIT = '0'
+	if ($env:BUN_JSC_aotMax16BitRegExpCodeBytes) { $vars.BUN_JSC_aotMax16BitRegExpCodeBytes = $env:BUN_JSC_aotMax16BitRegExpCodeBytes }
+}
 if ($Cpu -eq 'baseline') { $vars.BUN_AOT_CPU = 'baseline' }
 if (-not $KeepBytecode) { $vars.BUN_JSC_omitBytecodeFromStaticHeap = '1' }
 if ($Regexps) { $vars.BUN_JSC_aotRegExpsPath = $Regexps }
@@ -390,4 +408,4 @@ for ($i = 0; $i -lt $count; $i++) {
 $gaps = [double]$uninitialized['.pbgap']
 Log ("image {0:N1} MB, of it the static heap and code {1:N1} MB; uninitialized: {2}" -f ($sizeOfImage / 1MB), ($heapSections / 1MB), (($uninitialized.GetEnumerator() | Sort-Object Name | ForEach-Object { '{0} {1:N1} MB' -f $_.Name, ($_.Value / 1MB) }) -join ', '))
 if ($gaps -gt 8MB) { Die ("{0:N1} MB of room between the static heap's arenas (.pbgap), which is charged to the system's commit: the arenas were not where the build expected them (see its log)" -f ($gaps / 1MB)) }
-Log "done: $Out\pi.exe ($([math]::Round((Get-Item (Join-Path $Out 'pi.exe')).Length / 1MB)) MB, Pi $(($check.Trim() -split "`n")[-1]))"
+Log "done: $Out\pi.exe ($([math]::Round((Get-Item (Join-Path $Out 'pi.exe')).Length / 1MB)) MB, $(($check.Trim() -split "`n")[-1]))"

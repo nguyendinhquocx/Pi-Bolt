@@ -176,7 +176,8 @@ main() {
 
 	install_release
 	# PATH must keep working if compile or rollback swaps in a package without pi-start.
-	if [ "$PLATFORM-$VARIANT" = linux-x64 ] && [ -z "$TERMUX" ] && { [ -x "$INSTALL/$NAME/pi-start" ] || [ -f "$INSTALL/$NAME.start" ]; }; then
+	# (Not in Termux: pi-start is a static glibc program, and Android refuses a system call glibc makes as it starts.)
+	if { [ "$PLATFORM-$VARIANT" = linux-x64 ] || [ "$PLATFORM-$VARIANT" = linux-arm64 ]; } && [ -z "$TERMUX" ] && { [ -x "$INSTALL/$NAME/pi-start" ] || [ -f "$INSTALL/$NAME.start" ]; }; then
 		write_linux_start_command
 		build_command="$INSTALL/$NAME.start"
 		if [ "${PIBOLT_NO_PATH:-0}" = 1 ]; then installed_command="$build_command"; fi
@@ -209,7 +210,14 @@ main() {
 	if [ "$ACTION" = reinstall ] && [ -n "${installed:-}" ] && [ "${installed:-}" != "$SHOWN_VERSION" ]; then word=updated
 	elif [ "$ACTION" = reinstall ]; then word=reinstalled
 	else word=installed; fi
-	printf '\nPi-Bolt %s was %s successfully %s(Pi %s)%s.\n' "$SHOWN_VERSION" "$word" "$dim" "$("$INSTALL/$NAME/pi" --version)" "$reset"
+	# "Pi-Bolt 1.5.0, Pi 1.10.0, darwin-arm64, JIT off" -> "Pi 1.10.0, darwin-arm64, JIT off" (a release before 1.5.0 prints the
+	# Pi version first: "1.10.0 (Pi-Bolt 1.4.9, darwin-arm64, JIT off)").
+	about=$("$INSTALL/$NAME/pi" --version 2>/dev/null || true)
+	case "$about" in
+	"Pi-Bolt "*", Pi "*) about=${about#*, } ;;
+	*) about="Pi $about" ;;
+	esac
+	printf '\nPi-Bolt %s was %s successfully %s(%s)%s.\n' "$SHOWN_VERSION" "$word" "$dim" "$about" "$reset"
 	compiled_extensions_note "$COMPILED_BEFORE"
 	offer_extensions
 	offer_paseo
@@ -1506,6 +1514,8 @@ write_termux_launcher() {
 # Pi-Bolt in Termux, written by its installer (install.sh).
 if [ -n "\${LD_PRELOAD+x}" ]; then export PIBOLT_TERMUX_LD_PRELOAD="\$LD_PRELOAD"; unset LD_PRELOAD; fi
 if [ -z "\${TZ:-}" ]; then TZ=\$(getprop persist.sys.timezone 2>/dev/null) || TZ=""; if [ -n "\$TZ" ]; then export TZ; else unset TZ; fi; fi
+# HTTP keep-alive for multi-turn and multi-subagent sessions, as pi-start sets it elsewhere on Linux (what the user set is kept).
+export BUN_CONFIG_HTTP_KEEPALIVE_TIMEOUT="\${BUN_CONFIG_HTTP_KEEPALIVE_TIMEOUT:-60}" BUN_CONFIG_MAX_HTTP_REQUESTS="\${BUN_CONFIG_MAX_HTTP_REQUESTS:-512}"
 exec '$dir/pi' "\$@"
 EOF
 	chmod 755 "$1"
