@@ -71,6 +71,17 @@ const ENABLE_BUTTON_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h
 const ENABLE_ALL_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
 const DISABLE_MOUSE = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 const FOCUS_IN = "\x1b[I";
+
+/** Input a terminal can send while it is not focused: mouse reports (SGR or X10), and replies to queries (OSC, DCS, CSI ...R/t/c/n). */
+function isUnfocusedReport(data: string): boolean {
+	return (
+		data.startsWith("\x1b[<") ||
+		data.startsWith("\x1b[M") ||
+		data.startsWith("\x1b]") ||
+		data.startsWith("\x1bP") ||
+		/^\x1b\[[?>]?[\d;]*[Rtcn]$/.test(data)
+	);
+}
 const FOCUS_OUT = "\x1b[O";
 const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
 const END_SYNCHRONIZED_OUTPUT = "\x1b[?2026l";
@@ -306,9 +317,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private layingOutWholeDocument = false;
 	/**
 	 * Complete a partially loaded document for export, search or absolute navigation. Return whether the
-	 * layout needs refreshing. Without a paging hook, viewport input also requests the whole document.
+	 * layout needs refreshing. Without a paging hook, viewport input also requests the whole document. A number also
+	 * means it does, and is the rows the completion added above the rows of the last frame: without one, the change in
+	 * the document's height is taken to be that, including rows added below since the last frame.
 	 */
-	beforeDocumentRead: (() => boolean) | undefined;
+	beforeDocumentRead: (() => boolean | number) | undefined;
 	/**
 	 * Materialize the requested range in the primary document. Its first row is measured from the end.
 	 * The range includes the viewport and any active selection. Return undefined when unchanged, or the
@@ -421,21 +434,27 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const oldHeight = this.currentLayout && getScrollViewBox(this.currentLayout, view)?.children[0]?.rect.height;
 		const oldTop = view.scrollTop;
 		const following = view.isFollowingEnd;
-		if (!this.beforeDocumentRead()) return false;
+		const completed = this.beforeDocumentRead();
+		// (Nothing returned, as from a hook written before it could return a count, is nothing completed.)
+		if (completed === false || completed === undefined) return false;
 		if (
 			this.beforeViewportScroll &&
 			oldHeight !== undefined &&
 			!this.stopped &&
 			(!following || this.selectionAnchor || this.lastClick)
 		) {
-			// Measure the prefix at the width of the current frame, even if a resize triggered this read.
-			const layout = renderLayoutFrame(
-				this.layoutRoot ?? this.implicitScrollView,
-				this.previousScreenWidth,
-				this.previousScreenHeight,
-				() => this.requestRender(),
-			);
-			const added = (getScrollViewBox(layout, view)?.children[0]?.rect.height ?? oldHeight) - oldHeight;
+			let added = typeof completed === "number" ? completed : undefined;
+			if (added !== undefined) view.updateLayout(oldHeight + added, view.viewportHeight, () => this.requestRender());
+			else {
+				// Measure the prefix at the width of the current frame, even if a resize triggered this read.
+				const layout = renderLayoutFrame(
+					this.layoutRoot ?? this.implicitScrollView,
+					this.previousScreenWidth,
+					this.previousScreenHeight,
+					() => this.requestRender(),
+				);
+				added = (getScrollViewBox(layout, view)?.children[0]?.rect.height ?? oldHeight) - oldHeight;
+			}
 			this.shiftSelection(view, added);
 			if (!following) view.scrollTo(oldTop + added, { disableFollow: true });
 		}
@@ -905,6 +924,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		if (data === FOCUS_OUT) {
+			this.terminalUnfocused = true;
 			const hadActiveSelection = this.selectionPressActive;
 			const hadNonEmptyActiveSelection = hadActiveSelection && this.getSelectionBounds() !== undefined;
 			this.selectionPressActive = false;
@@ -926,7 +946,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.lastClick = undefined;
 			return { consume: true };
 		}
-		if (data === FOCUS_IN) return { consume: true };
+		if (data === FOCUS_IN) {
+			this.terminalUnfocused = false;
+			return { consume: true };
+		}
+		// A key reaches only a focused terminal: a focus-in report the terminal dropped (or one sent while Pi was stopped) does
+		// not leave streamed frames at the unfocused rate. (Not mouse reports or replies to queries, which can come unfocused.)
+		if (this.terminalUnfocused && !isUnfocusedReport(data)) this.terminalUnfocused = false;
 		if (
 			!this.beforeViewportScroll &&
 			this.beforeDocumentRead &&
