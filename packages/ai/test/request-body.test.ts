@@ -320,6 +320,24 @@ describe("jsonBodyParts", () => {
 		expect(await encode({ messages: items }, "messages", "c", toJSON)).toBe(JSON.stringify({ messages: items }));
 	});
 
+	it("joins a conversation past its first megabyte into fewer, larger chunks, byte-identical across appends and edits", async () => {
+		const messages: Record<string, unknown>[] = [{ role: "system", content: "System prompt" }];
+		let parts: Blob[] = [];
+		for (let i = 0; i < 400; i++) {
+			messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: long(`msg-${i} café 漢 `, 12 * 1024) });
+			if (i % 40 !== 39) continue;
+			const body = { model: "m", messages: [...messages], stream: true };
+			parts = jsonBodyParts(body, "messages", "coalesce-long")! as Blob[];
+			expect(await new Blob(parts).text()).toBe(JSON.stringify(body));
+		}
+		const large = parts.filter((part) => part.size >= 128 * 1024);
+		expect(large.slice(0, 8).every((part) => part.size < 256 * 1024)).toBe(true);
+		expect(large.length).toBeGreaterThan(12);
+		expect(large.slice(8).every((part) => part.size >= 512 * 1024)).toBe(true);
+		messages[300] = { role: "user", content: "edited inside a large chunk" };
+		await expectSame({ model: "m", messages: [...messages], stream: true }, "messages", "coalesce-long");
+	});
+
 	it("coalesces long stable prefixes into >= 128 KiB contiguous Blobs while staying byte-identical across edits and compaction", async () => {
 		const messages: Record<string, unknown>[] = [{ role: "system", content: "System prompt" }];
 		const conversation = "coalesce-prefix";
@@ -359,6 +377,39 @@ describe("jsonBodyParts", () => {
 		const regrownParts = jsonBodyParts(regrown, "messages", conversation)!;
 		expect(regrownParts.filter((part) => part.size >= 128 * 1024).length).toBeGreaterThanOrEqual(1);
 		expect(await new Blob(regrownParts).text()).toBe(JSON.stringify(regrown));
+	});
+
+	it("does not leave EMPTY Blobs in request-cache when encoding a later item throws", async () => {
+		const conversation = "deferred-throw-cache-cleanup";
+		const { beginRequestCache } = await import("../src/utils/request-cache.ts");
+		const m0 = { role: "user", content: "first" };
+		const m1 = { role: "assistant", content: "must not be dropped" };
+		const bad = { role: "user", content: 1n as unknown as string };
+		const run1 = beginRequestCache("test", { sessionId: conversation, immutableMessages: true }, ["ctx"])!;
+		const converted1: unknown[] = [];
+		for (const m of [m0, m1, bad]) {
+			run1.unit([m], undefined, converted1, (out) => {
+				out.push({ ...m });
+			});
+		}
+		run1.end();
+		expect(() =>
+			jsonBodyParts({ model: "m", messages: converted1 }, "messages", conversation, undefined, run1.sentValues()),
+		).toThrow();
+
+		// A subsequent turn reusing m0 and m1 from request-cache must serialize m1 intact.
+		const m2 = { role: "user", content: "third" };
+		const run2 = beginRequestCache("test", { sessionId: conversation, immutableMessages: true }, ["ctx"])!;
+		const converted2: unknown[] = [];
+		for (const m of [m0, m1, m2]) {
+			run2.unit([m], undefined, converted2, (out) => {
+				out.push({ ...m });
+			});
+		}
+		run2.end();
+		const body2 = { model: "m", messages: converted2 };
+		const parts2 = jsonBodyParts(body2, "messages", conversation, undefined, run2.sentValues())!;
+		expect(await new Blob(parts2).text()).toBe(JSON.stringify(body2));
 	});
 });
 

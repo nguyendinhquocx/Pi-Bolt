@@ -98,9 +98,13 @@ def loaded_libraries(executable):
 
 def check(executable, target):
     """Every libSystem import of `executable` binds to the same address with `target` as without it."""
-    # (The name is the word before "(from libSystem)": Xcode 16's dyld_info prints no index before it.)
-    imports = [line.split()[-3] for line in run("xcrun", "dyld_info", "-imports", str(executable)).splitlines()
-               if line.strip().endswith("(from libSystem)")]
+    # (From nm, not dyld_info -imports: Xcode 16's stops at an assertion on an executable with as many segments as --trim makes.
+    # nm leaves out __tlv_bootstrap, which every executable with thread-locals imports.)
+    imports = ["__tlv_bootstrap"]
+    for line in run("xcrun", "nm", "-m", "-u", str(executable)).splitlines():
+        words = line.split()
+        if words[-2:] == ["(from", "libSystem)"]:
+            imports.append(words[-3])
     if len(imports) < 100:
         raise RuntimeError(f"only {len(imports)} imports from libSystem: not the runtime this was made for")
     with tempfile.TemporaryDirectory() as temp:
@@ -140,11 +144,13 @@ def check(executable, target):
 def main():
     directory = Path(sys.argv[1])
     executable = directory / "pi-bin"
+    if not executable.exists():
+        executable = directory / "pi"
     target = directory / "libsystem"
     shutil.rmtree(target, ignore_errors=True)
     libraries, rpaths = dependents(executable)
     if "@rpath/libSystem.B.dylib" not in libraries or rpaths[:1] != [RPATH]:
-        print("libsystem: pi-bin loads libSystem from /usr/lib (an older runtime): none made", file=sys.stderr)
+        print(f"libsystem: {executable.name} loads libSystem from /usr/lib (an older runtime): none made", file=sys.stderr)
         return 0
     try:
         build(target)
@@ -152,7 +158,7 @@ def main():
     except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
         shutil.rmtree(target, ignore_errors=True)
         detail = getattr(error, "stderr", None) or error
-        print(f"libsystem: none made ({detail}); pi-bin would start with ~17 M more instructions without it", file=sys.stderr)
+        print(f"libsystem: none made ({detail}); {executable.name} would start with ~17 M more instructions without it", file=sys.stderr)
         return 1
     print(f"libsystem: {count} imports bind to the same addresses through it")
     return 0
