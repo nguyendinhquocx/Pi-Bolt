@@ -105,11 +105,13 @@ function applyExtensionFlagValues(
 			continue;
 		}
 		if (flag.type === "boolean") {
-			extensionsResult.runtime.flagValues.set(name, true);
+			extensionsResult.runtime.flagValues.set(name, value !== "false");
+			extensionsResult.runtime.explicitFlags?.add(name);
 			continue;
 		}
 		if (typeof value === "string") {
 			extensionsResult.runtime.flagValues.set(name, value);
+			extensionsResult.runtime.explicitFlags?.add(name);
 			continue;
 		}
 		diagnostics.push({
@@ -166,7 +168,7 @@ export async function createAgentSessionServices(
 	modelRuntime.registerWithoutRefresh(() => {
 		for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
 			try {
-				modelRuntime.registerProvider(name, config);
+				modelRuntime.registerProvider(name, config, extensionPath);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				diagnostics.push({
@@ -178,7 +180,7 @@ export async function createAgentSessionServices(
 		extensionsResult.runtime.pendingProviderRegistrations = [];
 		for (const { provider, extensionPath } of extensionsResult.runtime.pendingNativeProviderRegistrations) {
 			try {
-				modelRuntime.registerNativeProvider(provider);
+				modelRuntime.registerNativeProvider(provider, extensionPath);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				diagnostics.push({
@@ -190,7 +192,7 @@ export async function createAgentSessionServices(
 		extensionsResult.runtime.pendingNativeProviderRegistrations = [];
 		for (const { definition, extensionPath } of extensionsResult.runtime.pendingVirtualModelRegistrations) {
 			try {
-				modelRuntime.registerVirtualModel(definition);
+				modelRuntime.registerVirtualModel(definition, undefined, extensionPath);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				diagnostics.push({

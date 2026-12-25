@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { type AutocompleteProvider, CombinedAutocompleteProvider } from "../src/autocomplete.ts";
 import { Editor, wordWrapLine } from "../src/components/editor.ts";
-import { FAKE_CURSOR_START, renderFakeCursor, type TUI } from "../src/tui.ts";
+import { CURSOR_MARKER, FAKE_CURSOR_START, renderFakeCursor, type TUI, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { defaultEditorTheme } from "./test-themes.ts";
@@ -151,6 +151,21 @@ describe("Editor component", () => {
 			// Up should start fresh from most recent
 			editor.handleInput("\x1b[A");
 			assert.strictEqual(editor.getText(), "second");
+		});
+
+		it("exits history mode on accepting a completion", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "model" }], process.cwd()));
+			editor.addToHistory("/mo");
+			for (const key of ["\x1b[A", "\x05", "\t"]) editor.handleInput(key); // Up, Ctrl+E, Tab
+			await flushAutocomplete();
+			if (editor.isShowingAutocomplete()) editor.handleInput("\t");
+			assert.strictEqual(editor.getText(), "/model ");
+
+			editor.handleInput("\x1b[B"); // Down
+			assert.strictEqual(editor.getText(), "/model ");
+			editor.handleInput("\x1f"); // undo
+			assert.strictEqual(editor.getText(), "/mo");
 		});
 
 		it("does not add empty strings to history", () => {
@@ -2173,6 +2188,24 @@ describe("Editor component", () => {
 	});
 
 	describe("Autocomplete", () => {
+		it("undoes a completion of a provider that changes the given lines in place", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAutocompleteProvider({
+				getSuggestions: async () => ({ prefix: "he", items: [{ value: "hello", label: "hello" }] }),
+				applyCompletion: (lines, cursorLine, _cursorCol, item) => {
+					lines[cursorLine] = item.value;
+					return { lines, cursorLine, cursorCol: item.value.length };
+				},
+			});
+			editor.setText("first\nhe");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "first\nhello");
+			editor.handleInput("\x1b[45;5u"); // Ctrl+- (undo)
+			assert.strictEqual(editor.getText(), "first\nhe");
+			assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 2 });
+		});
+
 		it("moves the autocomplete selection with selection page keys (#7629)", async () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			let submitted = "";
@@ -2599,6 +2632,159 @@ describe("Editor component", () => {
 			editor.handleInput("\x01");
 			editor.handleInput("\r");
 			assert.strictEqual(editor.getText(), "see src/m");
+			assert.deepStrictEqual(submitted, []);
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+		});
+
+		it("submits the typed text when it no longer matches the selected suggestion", async () => {
+			for (const [typed, rest, expected] of [
+				["/log", "out", "/logout"],
+				["/log", "in", "/login"],
+				["/l", "ogi", "/login"],
+				["/log", "s are full", "/logs are full"],
+			] as const) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				editor.setAutocompleteProvider(
+					new CombinedAutocompleteProvider([{ name: "login" }, { name: "logout" }], process.cwd()),
+				);
+				const submitted: string[] = [];
+				editor.onSubmit = (text) => submitted.push(text);
+				for (const char of typed) editor.handleInput(char);
+				await flushAutocomplete();
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				for (const char of rest) editor.handleInput(char);
+				editor.handleInput("\r");
+				assert.deepStrictEqual(submitted, [expected]);
+			}
+		});
+
+		it("takes the file typed in full rather than the selected one of a stale list", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			for (const [typed, rest, values, expected] of [
+				["@read", "me", ["@readme-backup/", "@readme"], "readme "],
+				["@src/read", "me", ["@src/readme-backup/", "@src/readme"], "src/readme "],
+				['@"my n', "otes", ['@"my notes backup/"', '@"my notes"'], '"my notes" '],
+				// Not a file of the list yet: the selected one, as before.
+				["@read", "m", ["@readme-backup/", "@readme"], "readme-backup/"],
+			] as const) {
+				for (const key of ["\r", "\t"]) {
+					const editor = new Editor(createTestTUI(), defaultEditorTheme);
+					const submitted: string[] = [];
+					editor.onSubmit = (text) => submitted.push(text);
+					editor.setAutocompleteProvider({
+						getSuggestions: async () => ({
+							prefix: typed,
+							items: values.map((value) => ({
+								value,
+								label: value.replace(/^@"?|"$/g, ""),
+								trigger: "@",
+							})),
+						}),
+						applyCompletion: (...args) => provider.applyCompletion(...args),
+					});
+					editor.setText(typed);
+					editor.handleInput("\t");
+					await flushAutocomplete();
+					assert.strictEqual(editor.isShowingAutocomplete(), true);
+					for (const char of rest) editor.handleInput(char);
+					editor.handleInput(key);
+					assert.strictEqual(editor.getText(), expected);
+					assert.deepStrictEqual(submitted, []);
+				}
+			}
+		});
+
+		it("completes again after a cancelled request that never ends", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "wait", getArgumentCompletions: () => new Promise<never>(() => {}) }, { name: "help" }],
+				process.cwd(),
+			);
+			editor.setAutocompleteProvider(provider);
+			editor.setText("/wait ");
+			editor.handleInput("a");
+			await flushAutocomplete();
+			editor.setText("/he");
+			editor.handleInput("\t");
+			t.mock.timers.tick(250);
+			await flushAutocomplete();
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+		});
+
+		it("tells both listeners of a suggestion chosen with Enter", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAutocompleteProvider({
+				getSuggestions: async () => ({
+					prefix: "n",
+					items: [
+						{ value: "new", label: "new" },
+						{ value: "next", label: "next" },
+					],
+				}),
+				applyCompletion: () => ({ lines: ["new"], cursorLine: 0, cursorCol: 3 }),
+			});
+			editor.setText("n");
+			const calls: string[] = [];
+			editor.onChange = (text) => calls.push(text);
+			editor.onTextChange = () => calls.push("changed");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			editor.handleInput("\r");
+			assert.deepStrictEqual(calls, ["changed", "new"]);
+		});
+
+		it("keeps the text and closes the list when the provider fails to apply an item", async () => {
+			for (const choose of ["\t", "\r", "click"]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const submitted: string[] = [];
+				editor.onSubmit = (text) => submitted.push(text);
+				editor.setAutocompleteProvider({
+					getSuggestions: async () => ({
+						prefix: "n",
+						items: [
+							{ value: "new", label: "new" },
+							{ value: "next", label: "next" },
+						],
+					}),
+					applyCompletion: () => {
+						throw new Error("failed");
+					},
+				});
+				editor.setText("n");
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				editor.render(80);
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				if (choose === "click") {
+					editor.handleMouse({ type: "click", button: "left", x: 2, y: 3, width: 80, height: 5 } as TuiMouseEvent);
+				} else {
+					editor.handleInput(choose);
+				}
+				assert.strictEqual(editor.getText(), "n");
+				assert.strictEqual(editor.isShowingAutocomplete(), false);
+				assert.deepStrictEqual(submitted, []);
+			}
+		});
+
+		it("closes the list without a change when the cursor was moved to the end of the line", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([{ name: "model", description: "Choose a model" }], process.cwd()),
+			);
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			editor.setText("/mo please keep these words");
+			editor.handleInput("\x01");
+			for (let i = 0; i < 3; i++) editor.handleInput("\x1b[C");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			editor.handleInput("\x05");
+			editor.handleInput("\r");
+			assert.strictEqual(editor.getText(), "/mo please keep these words");
 			assert.deepStrictEqual(submitted, []);
 			assert.strictEqual(editor.isShowingAutocomplete(), false);
 		});
@@ -3571,6 +3757,22 @@ describe("Editor component", () => {
 			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 11 }); // Cursor unchanged
 		});
 
+		it("jumps backward from the start of a line to the line before", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+
+			editor.setText("abca\nabc");
+			editor.handleInput("\x01"); // Ctrl+A - go to start of line
+			editor.handleInput("\x1b\x1d"); // Ctrl+Alt+]
+			editor.handleInput("a");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 3 });
+
+			// Nothing is before the start of the text.
+			editor.handleInput("\x1b[H"); // Home
+			editor.handleInput("\x1b\x1d"); // Ctrl+Alt+]
+			editor.handleInput("a");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 0 });
+		});
+
 		it("is case-sensitive", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
@@ -3981,6 +4183,56 @@ describe("Editor component", () => {
 			editor.handleInput("\x1b[A"); // Up - line 1, col 0
 			editor.handleInput("\x1b[A"); // Up - line 0, col 8 (new sticky from restored position)
 			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 8 });
+		});
+
+		it("keeps the display column across wide characters", () => {
+			const up = "\x1b[A";
+			const down = "\x1b[B";
+			for (const paste of [false, true]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				// (With a paste in the text, vertical moves go through the map of all visual lines.)
+				if (paste) {
+					editor.handleInput(`\x1b[200~${"x".repeat(1001)}\x1b[201~`);
+					editor.handleInput("\n");
+				}
+				const first = paste ? 1 : 0;
+				const at = () => ({ line: editor.getCursor().line - first, col: editor.getCursor().col });
+				editor.insertTextAtCursor("漢字abcdef\n👍👍abcd\n12345");
+				editor.render(60);
+
+				editor.handleInput("\x1b[D"); // Column 4: after two wide characters
+				editor.handleInput(up);
+				assert.deepStrictEqual(at(), { line: 1, col: 4 });
+				editor.handleInput(up);
+				assert.deepStrictEqual(at(), { line: 0, col: 2 });
+
+				editor.handleInput(down);
+				editor.handleInput(down);
+				assert.deepStrictEqual(at(), { line: 2, col: 4 });
+
+				// Column 3 is the second half of the second wide character.
+				editor.handleInput("\x1b[D");
+				editor.handleInput(up);
+				assert.deepStrictEqual(at(), { line: 1, col: 2 });
+				editor.handleInput(up);
+				assert.deepStrictEqual(at(), { line: 0, col: 1 });
+				editor.handleInput(down);
+				editor.handleInput(down);
+				assert.deepStrictEqual(at(), { line: 2, col: 3 });
+			}
+		});
+
+		it("keeps the display column between the rows of a wrapped line of wide characters", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText(`${"漢".repeat(8)}\n1234567`);
+			editor.render(11); // Rows of five wide characters: columns 0-9, then 0-5
+			editor.handleInput("\x1b[A");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 8 });
+			editor.handleInput("\x1b[A");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 3 });
+			editor.handleInput("\x1b[B");
+			editor.handleInput("\x1b[B");
+			assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 7 });
 		});
 
 		it("handles multiple consecutive up/down movements", () => {
@@ -4428,6 +4680,17 @@ describe("Editor component", () => {
 			assert.strictEqual(submitted, pasteB);
 		});
 
+		it("keeps text that only looks like a marker when a paste is deleted", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("keep [paste #82] here ");
+			editor.handleInput(`\x1b[200~${bigPaste("alpha")}\x1b[201~`); // #1
+			editor.handleInput(`\x1b[200~${bigPaste("beta")}\x1b[201~`); // #2
+			editor.handleInput("\x1b[D"); // left over marker #2
+			editor.handleInput("\x7f"); // delete marker #1, renumber #2 -> #1
+			assert.match(editor.getText(), /^keep \[paste #82\] here \[paste #1 \+\d+ lines\]$/);
+			assert.strictEqual(editor.getExpandedText(), `keep [paste #82] here ${bigPaste("beta")}`);
+		});
+
 		// Regression tests for upstream #10351
 		it("keeps the paste content when one of two markers for the same paste is deleted", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
@@ -4565,6 +4828,23 @@ describe("Editor component", () => {
 			}
 		});
 
+		it("keeps the cursor in view after paging through markers wider than the editor", () => {
+			const editor = new Editor(createTestTUI(80, 24), defaultEditorTheme, { paddingX: 2 });
+			editor.focused = true;
+			const paste = `\x1b[200~${"l\n".repeat(15)}\x1b[201~`;
+			const keys = [paste, "\x1b[C", "\n", paste, "\n", "a", "a", "\x1b[5~", "a", paste, "\x1b[6~"];
+			editor.render(10);
+			for (const key of keys) {
+				editor.handleInput(key);
+				const lines = editor.render(10);
+				assert.strictEqual(
+					lines.filter((line) => line.includes(CURSOR_MARKER)).length,
+					1,
+					`after ${JSON.stringify(key)}: ${JSON.stringify(lines)}`,
+				);
+			}
+		});
+
 		it("does not crash when text + paste marker exceeds terminal width with cursor on marker", () => {
 			// Reproduce: terminal width 54, text "b".repeat(35) + "[paste #1 +27 lines]" + "bbbb"
 			// Cursor lands on the paste marker after word-wrap, causing the rendered line
@@ -4651,6 +4931,124 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.getExpandedText(), pastedText);
 		});
 
+		it("deletes a marker before one whose number gets a digit shorter", () => {
+			for (const count of [9, 10, 11]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const submitted: string[] = [];
+				editor.onSubmit = (text) => submitted.push(text);
+				const text = (n: number) => Array.from({ length: 11 }, () => `paste ${n}`).join("\n");
+				const paste = (n: number) => editor.handleInput(`\x1b[200~${text(n)}\x1b[201~`);
+				paste(1);
+				for (const key of "TAIL") editor.handleInput(key);
+				editor.handleInput("\x01");
+				for (let n = 2; n <= count; n++) paste(n);
+				editor.handleInput("\x1b[C");
+				editor.handleInput("\x7f");
+				editor.handleInput("\r");
+				const rest = Array.from({ length: count - 1 }, (_, index) => text(index + 2)).join("");
+				assert.deepStrictEqual(submitted, [`${rest}TAIL`], `${count} pastes`);
+			}
+		});
+
+		it("keeps the text of a marker inside a paste", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const first = `${"log\n".repeat(11)}see [paste #2] there`;
+			const second = "other\n".repeat(11);
+			editor.handleInput(`\x1b[200~${first}\x1b[201~`);
+			editor.handleInput(`\x1b[200~${second}\x1b[201~`);
+			assert.strictEqual(editor.getExpandedText(), first + second);
+		});
+
+		it("yanks a killed paste with its own text after the draft was submitted, undone or replaced", () => {
+			const text = (label: string) => Array.from({ length: 11 }, () => label).join("\n");
+			for (const reset of ["submit", "undo", "setText"]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				editor.handleInput(`\x1b[200~${text("alpha")}\x1b[201~`);
+				editor.handleInput("\x15");
+				if (reset === "submit") {
+					editor.handleInput("x");
+					editor.handleInput("\r");
+				} else if (reset === "undo") {
+					editor.handleInput("\x1b[45;5u");
+					editor.handleInput("\x1b[45;5u");
+				} else {
+					editor.setText("");
+				}
+				assert.strictEqual(editor.getText(), "");
+				editor.handleInput(`\x1b[200~${text("beta")}\x1b[201~`);
+				editor.handleInput(" ");
+				editor.handleInput("\x19");
+				assert.strictEqual(editor.getExpandedText(), `${text("beta")} ${text("alpha")}`, reset);
+			}
+		});
+
+		it("yanks a killed paste with its own text after undo gave its number to another paste", () => {
+			const text = (label: string) => Array.from({ length: 11 }, () => label).join("\n");
+			for (const others of [1, 2, 9]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const labels = Array.from({ length: others }, (_, index) => `first ${index}`);
+				for (const label of [...labels, "last"]) editor.handleInput(`\x1b[200~${text(label)}\x1b[201~`);
+				editor.handleInput("\x1b[D"); // before the last marker
+				for (let i = 0; i < others; i++) editor.handleInput("\x7f"); // its number goes down to 1
+				editor.handleInput("\x0b"); // Ctrl+K kills it
+				for (let i = 0; i <= others; i++) editor.handleInput("\x1f"); // undo all of that
+				editor.handleInput("\x05");
+				editor.handleInput("\x19");
+				const expected = [...labels, "last", "last"].map(text).join("");
+				assert.strictEqual(editor.getExpandedText(), expected, `${others} other pastes`);
+			}
+		});
+
+		it("yanks a killed paste with its own text when undo leaves no paste of that text", () => {
+			const text = (label: string) => Array.from({ length: 11 }, () => label).join("\n");
+			const paste = (label: string) => editor.handleInput(`\x1b[200~${text(label)}\x1b[201~`);
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			paste("alpha");
+			editor.handleInput("\x7f"); // delete the marker: number 1 is free again
+			paste("beta");
+			editor.handleInput("\x15"); // Ctrl+U kills it
+			for (let i = 0; i < 3; i++) editor.handleInput("\x1f"); // undo: number 1 is alpha
+			editor.handleInput("\x19");
+			assert.strictEqual(editor.getExpandedText(), text("alpha") + text("beta"));
+		});
+
+		it("does not put the cursor inside a marker with a click or a jump to a character", () => {
+			const text = Array.from({ length: 11 }, () => "alpha").join("\n");
+			for (const width of [80, 21, 20, 16]) {
+				for (const y of [1, 2]) {
+					const editor = new Editor(createTestTUI(width), defaultEditorTheme);
+					editor.handleInput(`\x1b[200~${text}\x1b[201~`);
+					const height = editor.render(width).length;
+					editor.handleMouse({ type: "click", button: "left", x: 3, y, width, height } as TuiMouseEvent);
+					editor.handleInput("X");
+					assert.ok(editor.getExpandedText().includes(text), `width ${width}, row ${y}`);
+				}
+			}
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.handleInput(`\x1b[200~${text}\x1b[201~`);
+			for (const key of " p") editor.handleInput(key);
+			for (const [key, jump] of [
+				["\x01", "\x1d"],
+				["\x05", "\x1b\x1d"],
+			] as const) {
+				editor.handleInput(key);
+				editor.handleInput(jump);
+				editor.handleInput("p");
+				assert.strictEqual(editor.getCursor().col, editor.getText().length - 1);
+			}
+		});
+
+		it("moves up from the cursor that undo restored", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText(`\u{1f642}\n${"ABCDEFGHIJ".repeat(8)}`);
+			editor.render(80);
+			for (const key of ["x", "\x01", "\x1b[C", "\x1b[A", "\x1f", "\x1b[A", "!"]) {
+				editor.handleInput(key);
+				editor.render(80);
+			}
+			assert.strictEqual(editor.getText().split("\n")[0], "\u{1f642}");
+		});
+
 		it("snaps to the paste marker start when navigating down into it", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
@@ -4726,6 +5124,47 @@ describe("Editor component", () => {
 			// Down to last line - should restore sticky col 10
 			editor.handleInput("\x1b[B");
 			assert.deepStrictEqual(editor.getCursor(), { line: 4, col: 10 });
+		});
+
+		it("keeps the column when moving down past the rows of a wrapped paste marker", () => {
+			const bigPaste = `\x1b[200~${"line\n".repeat(12)}\x1b[201~`;
+			const type = (editor: Editor, text: string) => {
+				for (const char of text) editor.handleInput(char);
+			};
+			const editor = new Editor(createTestTUI(10, 24), defaultEditorTheme);
+			type(editor, "ab");
+			editor.handleInput(bigPaste);
+			type(editor, "uvwxyzuvwxyz");
+			editor.render(10);
+			editor.handleInput("\x01");
+			editor.handleInput("\x1b[C");
+			editor.handleInput("\x1b[C");
+			// On the marker's first row, in its first column: the next row after the marker's, in the same column.
+			editor.handleInput("\x1b[B");
+			const { col } = editor.getCursor();
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\x1b[B");
+			assert.strictEqual(editor.getCursor().col, col);
+			assert.strictEqual(col, 25);
+		});
+
+		it("keeps the cursor in the text when Page Down skips the rows of a wrapped paste marker", () => {
+			const bigPaste = `\x1b[200~${"line\n".repeat(12)}\x1b[201~`;
+			const editor = new Editor(createTestTUI(4, 24), defaultEditorTheme);
+			for (const char of "hello world foo bar baz qux quux") editor.handleInput(char);
+			editor.handleInput("\n");
+			editor.handleInput(bigPaste);
+			for (const char of "zyxwvuts") editor.handleInput(char);
+			editor.render(4);
+			// The end of the first line.
+			editor.handleInput("\x01");
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[6~");
+			const { line, col } = editor.getCursor();
+			assert.strictEqual(line, 1);
+			assert.ok(col >= 0, `column ${col}`);
+			editor.handleInput("!");
+			assert.strictEqual(editor.getText().split("\n")[1]![col], "!");
 		});
 
 		it("does not get stuck moving down from a multi-visual-line paste marker", () => {

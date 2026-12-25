@@ -178,8 +178,8 @@ class PendingMessageQueue {
 		return drained;
 	}
 
-	clear(): void {
-		this.messages = [];
+	clear(keep?: (message: AgentMessage) => boolean): void {
+		this.messages = keep ? this.messages.filter(keep) : [];
 	}
 }
 
@@ -187,6 +187,12 @@ type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
 	abortController: AbortController;
+	/** The first failure of a listener, and whether the run had been cancelled before it. */
+	listenerFailure?: { error: unknown; aborted: boolean };
+	/** The model of the current turn's request, which hooks may have changed from the selected one. */
+	requestModel?: Model<any>;
+	/** Calls that run besides the first one of their ID, by ID: a model may give several calls one ID. */
+	repeatedToolCalls?: Map<string, number>;
 };
 
 /**
@@ -370,10 +376,10 @@ export class Agent {
 		this.followUpQueue.clear();
 	}
 
-	/** Remove all queued steering and follow-up messages. */
-	clearAllQueues(): void {
-		this.clearSteeringQueue();
-		this.clearFollowUpQueue();
+	/** Remove all queued steering and follow-up messages, except those `keep` returns true for. */
+	clearAllQueues(keep?: (message: AgentMessage) => boolean): void {
+		this.steeringQueue.clear(keep);
+		this.followUpQueue.clear(keep);
 	}
 
 	/** Returns true when either queue still contains pending messages. */
@@ -447,22 +453,35 @@ export class Agent {
 		}
 
 		if (lastMessage.role === "assistant") {
-			const queuedSteering = this.steeringQueue.drain();
-			if (queuedSteering.length > 0) {
-				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
-				return;
-			}
-
-			const queuedFollowUps = this.followUpQueue.drain();
-			if (queuedFollowUps.length > 0) {
-				await this.runPromptMessages(queuedFollowUps);
-				return;
-			}
-
+			if (await this.runQueuedMessages()) return;
 			throw new Error("Cannot continue from message role: assistant");
 		}
 
 		await this.runContinuation();
+	}
+
+	/**
+	 * Start a run with the next queued messages, steering before follow-ups. Unlike {@link continue}, its first request
+	 * has them also when the transcript ends with a user or tool-result message.
+	 * @returns false, without a run, when nothing is queued
+	 */
+	async runQueuedMessages(): Promise<boolean> {
+		if (this.activeRun) {
+			throw new Error("Agent is already processing. Wait for completion before continuing.");
+		}
+
+		const queuedSteering = this.steeringQueue.drain();
+		if (queuedSteering.length > 0) {
+			await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+			return true;
+		}
+
+		const queuedFollowUps = this.followUpQueue.drain();
+		if (queuedFollowUps.length > 0) {
+			await this.runPromptMessages(queuedFollowUps);
+			return true;
+		}
+		return false;
 	}
 
 	private normalizePromptInput(
@@ -496,6 +515,7 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
+				(model) => this.recordRequestModel(model),
 			);
 		});
 	}
@@ -508,8 +528,13 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
+				(model) => this.recordRequestModel(model),
 			);
 		});
+	}
+
+	private recordRequestModel(model: Model<any>): void {
+		if (this.activeRun) this.activeRun.requestModel = model;
 	}
 
 	private createContextSnapshot(): AgentContext {
@@ -572,7 +597,8 @@ export class Agent {
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
-		this.activeRun = { promise, resolve: resolvePromise, abortController };
+		const run: ActiveRun = { promise, resolve: resolvePromise, abortController };
+		this.activeRun = run;
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
@@ -581,19 +607,26 @@ export class Agent {
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
-			await this.handleRunFailure(error, abortController.signal.aborted);
+			const failure = run.listenerFailure ?? { error, aborted: abortController.signal.aborted };
+			try {
+				await this.handleRunFailure(failure.error, failure.aborted);
+			} finally {
+				// A reply that was still arriving has nobody left to read it.
+				abortController.abort();
+			}
 		} finally {
 			this.finishRun();
 		}
 	}
 
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
+		const model = this.activeRun?.requestModel ?? this._state.model;
 		const failureMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "" }],
-			api: this._state.model.api,
-			provider: this._state.model.provider,
-			model: this._state.model.id,
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
 			usage: EMPTY_USAGE,
 			stopReason: aborted ? "aborted" : "error",
 			errorMessage: error instanceof Error ? error.message : String(error),
@@ -627,8 +660,21 @@ export class Agent {
 		try {
 			return this.processEventsSync(event);
 		} catch (error) {
+			this.failRun(event, error);
 			return Promise.reject(error);
 		}
+	}
+
+	/**
+	 * A listener failed, which ends the run: cancel what still runs in it (the reply, other tools) right away. The run
+	 * ends with this error, not with those the cancel causes. (The loop goes on when a progress update fails.)
+	 */
+	private failRun(event: AgentEvent, error: unknown): void {
+		const run = this.activeRun;
+		if (!run || run.listenerFailure || event.type === "tool_execution_update") return;
+		run.listenerFailure = { error, aborted: run.abortController.signal.aborted };
+		// (Not within the event being delivered: a provider that answers the abort with an event would send it from inside.)
+		queueMicrotask(() => run.abortController.abort());
 	}
 
 	private processEventsSync(event: AgentEvent): Promise<void> | undefined {
@@ -647,6 +693,12 @@ export class Agent {
 				break;
 
 			case "tool_execution_start": {
+				if (this.activeRun && this._state.pendingToolCalls.has(event.toolCallId)) {
+					this.activeRun.repeatedToolCalls ??= new Map();
+					const repeated = this.activeRun.repeatedToolCalls;
+					repeated.set(event.toolCallId, (repeated.get(event.toolCallId) ?? 0) + 1);
+					break;
+				}
 				const pendingToolCalls = new Set(this._state.pendingToolCalls);
 				pendingToolCalls.add(event.toolCallId);
 				this._state.pendingToolCalls = pendingToolCalls;
@@ -654,6 +706,12 @@ export class Agent {
 			}
 
 			case "tool_execution_end": {
+				const repeated = this.activeRun?.repeatedToolCalls;
+				const others = repeated?.get(event.toolCallId);
+				if (repeated && others) {
+					repeated.set(event.toolCallId, others - 1);
+					break;
+				}
 				const pendingToolCalls = new Set(this._state.pendingToolCalls);
 				pendingToolCalls.delete(event.toolCallId);
 				this._state.pendingToolCalls = pendingToolCalls;
@@ -661,6 +719,7 @@ export class Agent {
 			}
 
 			case "turn_end":
+				if (this.activeRun) this.activeRun.requestModel = undefined;
 				if (event.message.role === "assistant" && event.message.errorMessage) {
 					this._state.errorMessage = event.message.errorMessage;
 				}
@@ -728,13 +787,18 @@ export class Agent {
 		event: AgentEvent,
 		signal: AbortSignal,
 	): Promise<void> {
-		await secondResult;
-		if (this.singleListener === first && this.secondListener === second) return;
-		if (this.listeners.size === 0) return;
-		for (const listener of this.listeners) {
-			if (listener === first || listener === second) continue;
-			const nextResult = listener(event, signal);
-			if (isPromiseLike(nextResult)) await nextResult;
+		try {
+			await secondResult;
+			if (this.singleListener === first && this.secondListener === second) return;
+			if (this.listeners.size === 0) return;
+			for (const listener of this.listeners) {
+				if (listener === first || listener === second) continue;
+				const nextResult = listener(event, signal);
+				if (isPromiseLike(nextResult)) await nextResult;
+			}
+		} catch (error) {
+			this.failRun(event, error);
+			throw error;
 		}
 	}
 
@@ -744,12 +808,17 @@ export class Agent {
 		event: AgentEvent,
 		signal: AbortSignal,
 	): Promise<void> {
-		await pending;
-		if ((this.singleListener === single && this.secondListener === null) || this.listeners.size === 0) return;
-		const listeners = this.listeners.values();
-		for (let next = listeners.next(); !next.done; next = listeners.next()) {
-			if (next.value === single) continue;
-			await next.value(event, signal);
+		try {
+			await pending;
+			if ((this.singleListener === single && this.secondListener === null) || this.listeners.size === 0) return;
+			const listeners = this.listeners.values();
+			for (let next = listeners.next(); !next.done; next = listeners.next()) {
+				if (next.value === single) continue;
+				await next.value(event, signal);
+			}
+		} catch (error) {
+			this.failRun(event, error);
+			throw error;
 		}
 	}
 
@@ -759,9 +828,14 @@ export class Agent {
 		event: AgentEvent,
 		signal: AbortSignal,
 	): Promise<void> {
-		await pending;
-		for (let next = listeners.next(); !next.done; next = listeners.next()) {
-			await next.value(event, signal);
+		try {
+			await pending;
+			for (let next = listeners.next(); !next.done; next = listeners.next()) {
+				await next.value(event, signal);
+			}
+		} catch (error) {
+			this.failRun(event, error);
+			throw error;
 		}
 	}
 }

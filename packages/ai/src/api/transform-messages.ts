@@ -9,6 +9,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../types.ts";
+import { shortHash } from "../utils/hash.ts";
 import { isBoundaryMessage, type RequestCacheRun } from "../utils/request-cache.ts";
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
@@ -16,7 +17,7 @@ const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not s
 const ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
 
 /** An error tool result split into a text-only result and the images to send after the tool results. */
-export interface SplitErrorToolResult {
+export interface SplitToolResult {
 	/** The result content with each run of images replaced by a note. */
 	content: TextContent[];
 	/** Text naming the tool call, to send before `images`. */
@@ -30,13 +31,17 @@ export interface SplitErrorToolResult {
  * images after all tool results of the turn, in the same user message. Returns undefined for results
  * that need no split (#10794).
  */
-export function splitErrorToolResultImages(msg: ToolResultMessage): SplitErrorToolResult | undefined {
-	if (!msg.isError) return undefined;
+export function splitErrorToolResultImages(msg: ToolResultMessage): SplitToolResult | undefined {
+	return msg.isError ? splitToolResultImages(msg) : undefined;
+}
+
+/** Split the images out of any tool result, for models that take images only outside of tool results. */
+export function splitToolResultImages(msg: ToolResultMessage): SplitToolResult | undefined {
 	const images = msg.content.filter((block): block is ImageContent => block.type === "image");
 	if (images.length === 0) return undefined;
 	return {
 		content: replaceImagesWithPlaceholder(msg.content, ERROR_TOOL_IMAGE_PLACEHOLDER),
-		caption: `Images from the error result of tool call ${msg.toolCallId} (${msg.toolName}):`,
+		caption: `Images from the ${msg.isError ? "error result" : "result"} of tool call ${msg.toolCallId} (${msg.toolName}):`,
 		images,
 	};
 }
@@ -59,6 +64,16 @@ function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], p
 	}
 
 	return result;
+}
+
+/**
+ * `allowed` (the tool call id `id` with the characters an API accepts), cut to `maxLength` characters. A cut id ends in
+ * a hash of the whole `id`: ids that differ only after the cut stay different, and an id is cut the same in every request.
+ */
+export function limitToolCallId(id: string, allowed: string, maxLength: number): string {
+	if (allowed.length <= maxLength) return allowed;
+	const hash = shortHash(id);
+	return `${allowed.slice(0, maxLength - hash.length - 1)}_${hash}`;
 }
 
 /** The tool call ids of a run of tool results, as one value to compare (a unit's extra in request-cache.ts). */
@@ -247,8 +262,16 @@ export function transformMessages<TApi extends Api>(
 			const result = cache
 				? cache.deriveWith(source, "", transformAssistant, msg, model, normalizeToolCallId)
 				: transformAssistant(msg, model, normalizeToolCallId);
+			if (result.toolCalls) {
+				toolCallsAt[index - start] = result.toolCalls;
+				// A call that keeps an id which an earlier call was renamed from: the results after it are its own.
+				if (toolCallIdMap.size > 0 || earlierRenames) {
+					for (const { id } of result.toolCalls) {
+						if (toolCallIdMap.has(id) || earlierRenames?.has(id)) toolCallIdMap.set(id, id);
+					}
+				}
+			}
 			if (result.renamedIds) for (const [id, normalizedId] of result.renamedIds) toolCallIdMap.set(id, normalizedId);
-			if (result.toolCalls) toolCallsAt[index - start] = result.toolCalls;
 			transformed.push(result.message);
 		} else {
 			// System messages pass through unchanged

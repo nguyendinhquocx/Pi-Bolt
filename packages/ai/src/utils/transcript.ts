@@ -1,4 +1,4 @@
-import type { Context, Message, SystemMessage, Tool, ToolReference, TranscriptContext } from "../types.ts";
+import type { Api, Context, Message, Model, SystemMessage, Tool, ToolReference, TranscriptContext } from "../types.ts";
 import { contentText, getSystemMessageText } from "./text.ts";
 
 export type { TranscriptContext } from "../types.ts";
@@ -59,19 +59,32 @@ export interface TranscriptMeta {
 	readonly allStandardLlmRoles: boolean;
 	readonly systemIndices: readonly number[];
 	readonly hasDiagnostics: boolean;
+	/**
+	 * The list the metadata was computed from, which its owner only appends to. Copies of it can be edited by whoever
+	 * holds them, so the metadata is used for a copy only while its messages are still the same objects in the same
+	 * order. Without it, the caller promises that the array itself does not change.
+	 */
+	readonly source?: readonly unknown[];
 }
 
 const transcriptMetaMap = new WeakMap<readonly unknown[], TranscriptMeta>();
 
-/** Attach exact precomputed transcript metadata to an immutable/projected message array for O(1) scans. */
+/** Attach exact precomputed transcript metadata to a message array. A copy that can be edited needs `meta.source`. */
 export function setTranscriptMeta(messages: readonly unknown[], meta: TranscriptMeta): void {
 	transcriptMetaMap.set(messages, meta);
 }
 
-/** Return exact metadata when `messages` still has the recorded length; undefined otherwise. */
+/** Return exact metadata when `messages` still holds the recorded messages; undefined otherwise. */
 export function getTranscriptMeta(messages: readonly unknown[]): TranscriptMeta | undefined {
 	const meta = transcriptMetaMap.get(messages);
-	return meta !== undefined && meta.length === messages.length ? meta : undefined;
+	if (meta === undefined || meta.length !== messages.length) return undefined;
+	const source = meta.source;
+	if (source !== undefined && source !== messages) {
+		for (let i = 0; i < messages.length; i++) {
+			if (messages[i] !== source[i]) return undefined;
+		}
+	}
+	return meta;
 }
 
 /** Resolve the tools available after applying every transcript delta in order. */
@@ -281,6 +294,51 @@ export function resolveTranscript(
 	supportsMidConvoSystemMessages: boolean | undefined,
 ): TranscriptContext {
 	return supportsMidConvoSystemMessages ? context : collapseSystemMessages(context);
+}
+
+/** Whether later system messages stay in place in requests to `model`; if not, only their net result is sent. */
+export function keepsLaterSystemMessages(model: Model<Api>): boolean {
+	// (The compat type of some APIs does not have the field: they never keep them.)
+	const compat = model.compat as { supportsMidConvoSystemMessages?: boolean } | undefined;
+	return compat?.supportsMidConvoSystemMessages === true;
+}
+
+/**
+ * Characters of the sections and tool declarations that the system messages from `start` on replace or remove, in
+ * earlier messages and in each other. {@link collapseSystemMessages} leaves this text out, so an estimate that adds the
+ * messages from `start` on to a measured prefix subtracts it.
+ */
+export function countReplacedSystemChars(messages: TranscriptMessages, start: number): number {
+	const sections = new Set<string>();
+	const tools = new Set<string>();
+	let chars = 0;
+	// Newest first: what a message sets is replaced by any later message that sets the same name.
+	for (let i = messages.length - 1; i >= start; i--) {
+		const message = messages[i]!;
+		if (!isSystemMessage(message)) continue;
+		for (const [name, value] of Object.entries(message.sections ?? {})) {
+			if (sections.has(name)) chars += value?.length ?? 0;
+			sections.add(name);
+		}
+		for (const tool of message.toolsAdded ?? []) {
+			if (tools.has(tool.name)) chars += JSON.stringify(tool).length;
+			tools.add(tool.name);
+		}
+		for (const tool of message.toolsRemoved ?? []) tools.add(tool.name);
+	}
+	// Of the messages before `start`, only the newest declaration of each name was still in use.
+	for (let i = start - 1; i >= 0 && sections.size + tools.size > 0; i--) {
+		const message = messages[i]!;
+		if (!isSystemMessage(message)) continue;
+		for (const [name, value] of Object.entries(message.sections ?? {})) {
+			if (sections.delete(name)) chars += value?.length ?? 0;
+		}
+		for (const tool of message.toolsAdded ?? []) {
+			if (tools.delete(tool.name)) chars += JSON.stringify(tool).length;
+		}
+		for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+	}
+	return chars;
 }
 
 /** Strip executable and display-only fields from a tool before transcript comparison or persistence. */

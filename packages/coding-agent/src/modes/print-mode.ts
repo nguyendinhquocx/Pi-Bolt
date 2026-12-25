@@ -25,6 +25,8 @@ export interface PrintModeOptions {
 	messages?: string[];
 	/** First message to send (may contain @file content) */
 	initialMessage?: string;
+	/** Text of files and stdin to put before the initial message, once its command is expanded */
+	initialAttachedText?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
 }
@@ -41,7 +43,7 @@ const DISPOSE_TIMEOUT_MS = 5_000;
  * Sends prompts to the agent and outputs the result.
  */
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
-	const { mode, messages = [], initialMessage, initialImages } = options;
+	const { mode, messages = [], initialMessage, initialAttachedText, initialImages } = options;
 	let exitCode = 0;
 	let session = runtimeHost.session;
 	// Why the current prompt's overflow recovery gave up, if it did. Recovery removes the failed reply before it
@@ -49,8 +51,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let overflowRecoveryFailure: string | undefined;
 	/** The last reply the current prompt produced, as it ended. */
 	let promptReply: AssistantMessage | undefined;
+	/** Whether a prompt of this run has had a reply: without one, the session's last reply is of an earlier run. */
+	let replied = false;
 	/** The session's last message before the current prompt: a reply it still ends on is not the prompt's. */
 	let beforePrompt: unknown;
+	/** The session's last message before the first prompt. */
+	let beforeRun: unknown;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 	let disposing: Promise<void> | undefined;
@@ -94,6 +100,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	exitOnUncaughtErrors();
 
 	runtimeHost.setRebindSession(async () => {
+		// The messages of a session a command opened are not this run's either.
+		beforePrompt = beforeRun = runtimeHost.session.state.messages.at(-1);
 		await rebindSession();
 		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 	});
@@ -110,6 +118,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				promptReply = event.message as AssistantMessage;
+				replied = true;
 			}
 			if (serializeEventLine) writeRawStdout(serializeEventLine(event));
 		});
@@ -157,12 +166,15 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		}
 
 		await rebindSession();
+		beforeRun = session.state.messages.at(-1);
 
 		if (initialMessage) {
 			overflowRecoveryFailure = undefined;
 			promptReply = undefined;
 			beforePrompt = session.state.messages.at(-1);
-			await session.prompt(initialMessage, { images: initialImages });
+			await session.prompt(initialMessage, { images: initialImages, attachedText: initialAttachedText });
+			// An extension command's own prompt runs after the command returns.
+			await session.waitForExtensionMessages();
 		}
 
 		for (const message of messages) {
@@ -170,6 +182,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			promptReply = undefined;
 			beforePrompt = session.state.messages.at(-1);
 			await session.prompt(message);
+			await session.waitForExtensionMessages();
 		}
 
 		// The run's outcome is its last prompt's: the last reply that prompt produced, as it ended (a retry or an overflow
@@ -194,8 +207,15 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			}
 			exitCode = 1;
 		} else {
-			if (mode === "text" && lastMessage?.role === "assistant") {
-				for (const content of (lastMessage as AssistantMessage).content) {
+			// (An extension's message may follow the reply: the prompt's reply is printed all the same.)
+			const answer =
+				lastMessage?.role === "custom" && reply
+					? state.messages.findLast((message) => message.role !== "custom")
+					: lastMessage;
+			// A command that ran no turn in a resumed session prints nothing, not that session's old reply.
+			const isOldReply = (initialMessage || messages.length > 0) && !replied && answer === beforeRun;
+			if (mode === "text" && answer?.role === "assistant" && !isOldReply) {
+				for (const content of (answer as AssistantMessage).content) {
 					if (content.type === "text") {
 						// The reply as text: escape sequences in it would act on the terminal it is printed to.
 						writeRawStdout(`${sanitizeTerminalText(content.text)}\n`);

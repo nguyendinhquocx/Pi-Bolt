@@ -36,6 +36,7 @@ import type {
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
+import { parseToolCallArguments } from "../utils/json-parse.ts";
 import type { RequestCacheRun } from "../utils/request-cache.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
@@ -51,7 +52,7 @@ import {
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
 import { collectReasoningDrops, droppedBlocksOf, isDroppedBlock, type ReasoningDropFormat } from "./reasoning-drops.ts";
-import { transformMessages } from "./transform-messages.ts";
+import { limitToolCallId, transformMessages } from "./transform-messages.ts";
 
 // =============================================================================
 // Utilities
@@ -114,6 +115,9 @@ function convertToolResultOutput<TApi extends Api>(
 	return output;
 }
 
+/** How long to wait for the end of the response after its terminal event: some servers keep the connection open. */
+const RESPONSES_END_TIMEOUT_MS = 1_000;
+
 export interface OpenAIResponsesStreamOptions {
 	onProviderStreamEvent?: StreamOptions["onProviderStreamEvent"];
 	serviceTier?: ResponseCreateParamsStreaming["service_tier"];
@@ -126,10 +130,14 @@ export interface OpenAIResponsesStreamOptions {
 		usage: Usage,
 		serviceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
 	) => void;
+	/** Ends the stream; called when the server has not ended it a second after the terminal event. */
+	close?: () => void;
 }
 
 export interface ConvertResponsesMessagesOptions {
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
+	/** From `getRedefinedGrammarToolInputs`. Not part of what `cache` covers: convert without a cache when it is set. */
+	redefinedGrammarToolInputs?: ReadonlyMap<ToolCall, string | undefined>;
 	/** Whether later system messages are sent in place; otherwise they are folded into the leading prompt. */
 	supportsMidConvoSystemMessages?: boolean;
 	supportsAdditionalTools?: boolean;
@@ -199,6 +207,41 @@ function renderToolRemovalNotice(names: readonly string[]): string {
 	return `The following tools are no longer available. Do not call them:\n${names.map((name) => `- ${name}`).join("\n")}`;
 }
 
+/**
+ * The calls to a grammar tool (`properties`: its input property by name) that were made while the transcript declared
+ * the tool with another input: the property they were made with, or undefined when the tool took JSON arguments then.
+ * Such a call has no string under the current property, so it is replayed the way it was made. Undefined when there are
+ * none. `messages` is the transcript before its system messages are collapsed.
+ */
+export function getRedefinedGrammarToolInputs(
+	messages: readonly Message[],
+	properties: ReadonlyMap<string, string>,
+): ReadonlyMap<ToolCall, string | undefined> | undefined {
+	if (properties.size === 0) return undefined;
+	/** The tools whose latest declaration so far has another input than the current one. */
+	const redefined = new Map<string, string | undefined>();
+	let inputs: Map<ToolCall, string | undefined> | undefined;
+	for (const message of messages) {
+		if (message.role === "system") {
+			for (const tool of message.toolsAdded ?? []) {
+				const current = properties.get(tool.name);
+				if (current === undefined) continue;
+				const property = resolveGrammarConstrainedSampling(tool, true)?.inputProperty;
+				if (property === current) redefined.delete(tool.name);
+				else redefined.set(tool.name, property);
+			}
+		} else if (message.role === "assistant" && redefined.size > 0) {
+			// (Untyped callers may leave the content out, as transformMessages allows.)
+			for (const block of message.content ?? []) {
+				if (block.type !== "toolCall" || !redefined.has(block.name)) continue;
+				inputs ??= new Map();
+				inputs.set(block, redefined.get(block.name));
+			}
+		}
+	}
+	return inputs;
+}
+
 /** What the conversion loop carries from one message to the next (kept in a request-cache.ts checkpoint). */
 interface ResponsesState {
 	msgIndex: number;
@@ -243,8 +286,7 @@ export function convertResolvedResponsesInput<TApi extends Api>(
 
 	const normalizeIdPart = (part: string): string => {
 		const sanitized = part.replace(/[^a-zA-Z0-9_-]/g, "_");
-		const normalized = sanitized.length > 64 ? sanitized.slice(0, 64) : sanitized;
-		return normalized.replace(/_+$/, "");
+		return limitToolCallId(part, sanitized, 64).replace(/_+$/, "");
 	};
 
 	const buildForeignResponsesItemId = (itemId: string): string => {
@@ -281,14 +323,34 @@ export function convertResolvedResponsesInput<TApi extends Api>(
 	];
 	const resumed = cache?.resume<ResponsesState>(input, extras);
 	const sources: (Message | undefined)[] = [];
+	const redefinedInputs = options?.redefinedGrammarToolInputs;
 	const transformedMessages = transformMessages(
 		input,
 		model,
 		normalizeToolCallId,
 		cache,
-		cache ? sources : undefined,
+		cache || redefinedInputs ? sources : undefined,
 		{ preserveTextOnlyReplies: true },
 	);
+	/** `redefinedInputs` by the (possibly renamed) id of the call, which its result has too. */
+	const redefinedInputsById = new Map<string, string | undefined>();
+	if (redefinedInputs) {
+		for (const [index, message] of transformedMessages.entries()) {
+			const source = sources[index];
+			if (message.role !== "assistant" || source?.role !== "assistant") continue;
+			// transformMessages keeps every tool call of a reply, in order.
+			const calls = message.content.filter((block) => block.type === "toolCall");
+			const sourceCalls = (source.content ?? []).filter((block) => block.type === "toolCall");
+			for (const [at, call] of sourceCalls.entries()) {
+				if (redefinedInputs.has(call)) redefinedInputsById.set(calls[at]!.id, redefinedInputs.get(call));
+			}
+		}
+	}
+	/** The input property of a grammar tool call; undefined for a call with JSON arguments. */
+	const grammarInputProperty = (callId: string, toolName: string): string | undefined =>
+		redefinedInputsById.has(callId)
+			? redefinedInputsById.get(callId)
+			: options?.grammarToolInputProperties?.get(toolName);
 	/**
 	 * Converts one message with `convert`, which pushes what it converts to and returns what the loop needs besides;
 	 * with the cache, the values of an unchanged message are reused. `extra` is what the conversion reads besides the
@@ -485,7 +547,7 @@ export function convertResolvedResponsesInput<TApi extends Api>(
 					} else if (block.type === "toolCall") {
 						const toolCall = block as ToolCall;
 						const [callId, itemIdRaw] = toolCall.id.split("|");
-						const customInputProperty = options?.grammarToolInputProperties?.get(toolCall.name);
+						const customInputProperty = grammarInputProperty(toolCall.id, toolCall.name);
 						let itemId: string | undefined = itemIdRaw;
 
 						// For different-model messages, set id to undefined to avoid pairing validation.
@@ -518,9 +580,7 @@ export function convertResolvedResponsesInput<TApi extends Api>(
 							out.push({
 								type: "custom_tool_call",
 								...replayedCall,
-								input: sanitizeSurrogates(
-									getGrammarToolInput(toolCall.name, toolCall.arguments, customInputProperty),
-								),
+								input: sanitizeSurrogates(getGrammarToolInput(toolCall, customInputProperty)),
 							});
 						} else {
 							out.push({
@@ -545,7 +605,7 @@ export function convertResolvedResponsesInput<TApi extends Api>(
 				const [callId] = msg.toolCallId.split("|");
 				const output = convertToolResultOutput(model, msg.content);
 
-				if (options?.grammarToolInputProperties?.has(msg.toolName)) {
+				if (grammarInputProperty(msg.toolCallId, msg.toolName) !== undefined) {
 					out.push({
 						type: "custom_tool_call_output",
 						call_id: callId,
@@ -637,6 +697,8 @@ type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
 
 export interface ResponsesStreamProcessor {
 	processEvent: (event: ResponseStreamEvent) => void | Promise<void>;
+	/** Whether the terminal event has arrived: the reply is complete, whatever becomes of the connection. */
+	ended: () => boolean;
 	finish: () => void;
 }
 
@@ -647,11 +709,14 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 	options?: OpenAIResponsesStreamOptions,
 ): ResponsesStreamProcessor {
 	let sawTerminalResponseEvent = false;
+	let endTimer: ReturnType<typeof setTimeout> | undefined;
 	const outputSlots = new Map<number, ResponsesOutputSlot>();
 	// Tool calls whose output_item.done has not arrived yet.
 	const unfinishedToolCalls = new Set<ToolCall>();
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
+		// The terminal event's status stands, whatever comes after it.
+		if (sawTerminalResponseEvent) return;
 		if (item.type === "message" && item.phase === "final_answer") {
 			output.stopReason = "stop";
 		}
@@ -740,6 +805,20 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 		}
 		return undefined;
 	};
+	/** Whether `item` repeats a tool call that already ended: the same call, item, name and input. */
+	const isRepeatedToolCall = (item: ResponseOutputItem): boolean => {
+		if ((item.type !== "function_call" && item.type !== "custom_tool_call") || !item.call_id) return false;
+		const id = `${item.call_id}|${item.id}`;
+		return output.content.some((block) => {
+			if (block.type !== "toolCall" || block.id !== id || block.name !== item.name) return false;
+			if (unfinishedToolCalls.has(block)) return false;
+			const input =
+				item.type === "function_call"
+					? parseToolCallArguments(item.arguments || "").arguments
+					: { [options?.grammarToolInputProperties?.get(item.name) ?? "input"]: item.input || "" };
+			return JSON.stringify(input) === JSON.stringify(block.arguments);
+		});
+	};
 	const getOrCreateSlot = (outputIndex: number, item: ResponseOutputItem): ResponsesOutputSlot | undefined => {
 		return outputSlots.get(outputIndex) ?? createSlot(outputIndex, item);
 	};
@@ -765,6 +844,7 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 		response: Extract<ResponseStreamEvent, { type: "response.completed" | "response.incomplete" }>["response"],
 	): void => {
 		sawTerminalResponseEvent = true;
+		if (options?.close) endTimer ??= setTimeout(options.close, RESPONSES_END_TIMEOUT_MS);
 		backfillReasoningSignatures(response.output ?? []);
 		appendReasoningRemovals(output, response.input_transformations);
 		if (response?.id) {
@@ -885,6 +965,7 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 			pushToolCallDelta(slot, closeCustomInput(slot.block, slot.input, event.input));
 		} else if (event.type === "response.output_item.done") {
 			const item = event.item;
+			if (!outputSlots.has(event.output_index) && isRepeatedToolCall(item)) return;
 			applyMessagePhaseStopReason(item);
 			const slot = getOrCreateSlot(event.output_index, item);
 
@@ -970,13 +1051,15 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 	};
 
 	const finish = (): void => {
+		clearTimeout(endTimer);
 		if (!sawTerminalResponseEvent) {
 			throw new Error("OpenAI Responses stream ended before a terminal response event");
 		}
 		// The agent runs every tool call in the final message. Refuse to hand over calls whose
 		// output_item.done never arrived: their arguments may be cut off or mixed up, e.g. when a
 		// non-compliant server omits output_index.
-		if (output.stopReason === "toolUse") {
+		// ("stop" with a tool call: it was opened after the terminal event.)
+		if (output.stopReason === "toolUse" || output.stopReason === "stop") {
 			for (const toolCall of unfinishedToolCalls) {
 				throw new Error(
 					`OpenAI Responses stream completed with an unfinished tool call: ${toolCall.name} (${toolCall.id})`,
@@ -985,7 +1068,7 @@ export function createResponsesStreamProcessor<TApi extends Api>(
 		}
 	};
 
-	return { processEvent, finish };
+	return { processEvent, ended: () => sawTerminalResponseEvent, finish };
 }
 
 export async function processResponsesStream<TApi extends Api>(

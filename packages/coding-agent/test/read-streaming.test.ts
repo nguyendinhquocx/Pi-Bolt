@@ -209,7 +209,7 @@ describe("read tool streaming", () => {
 		}
 	});
 
-	it("uses readFile for operations without createReadStream and for fractional or negative ranges", async () => {
+	it("uses readFile for operations without createReadStream, and whole lines for fractional or negative ranges", async () => {
 		const text = "one\ntwo\nthree\nfour";
 		const ops: ReadOperations = { readFile: async () => Buffer.from(text), access: async () => {} };
 		const withStream: ReadOperations = { ...streamingOps(Buffer.from(text), 1), readFile: ops.readFile };
@@ -220,13 +220,13 @@ describe("read tool streaming", () => {
 		] as const) {
 			expect(await readWith(ops, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
 		}
-		// Array slicing defines these: limit -1 selects all lines but the last.
-		for (const [offset, limit] of [
-			[2.5, 1],
-			[undefined, -1],
-			[1, 1.5],
+		// Whole lines, and at least one.
+		for (const [offset, limit, expected] of [
+			[2.5, 1, "two\n\n[2 more lines in file. Use offset=3 to continue.]"],
+			[undefined, -1, "one\n\n[3 more lines in file. Use offset=2 to continue.]"],
+			[1, 1.5, "one\n\n[3 more lines in file. Use offset=2 to continue.]"],
 		] as const) {
-			expect(await readWith(withStream, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
+			expect(await readWith(withStream, offset, limit)).toEqual({ text: expected, details: undefined });
 		}
 	});
 
@@ -336,6 +336,23 @@ describe("read tool streaming", () => {
 		expect(output).toBe(
 			`[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c ${DEFAULT_MAX_BYTES}]`,
 		);
+	});
+
+	it.skipIf(process.platform === "win32")("suggests a command that reads a long line of any file name", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-read-long-"));
+		try {
+			const tool = createReadToolDefinition(dir);
+			const names = ["plain.txt", "long line.txt", "it's $HOME.txt", "-n.txt"];
+			for (const name of names) writeFileSync(join(dir, name), "x".repeat(DEFAULT_MAX_BYTES + 1));
+			for (const path of [...names, pathToFileURL(join(dir, "long line.txt")).href]) {
+				const result = await tool.execute("call", { path }, undefined, undefined, undefined as never);
+				const text = (result.content[0] as { text: string }).text;
+				const command = /Use bash: (.*)\]$/.exec(text)?.[1] ?? "";
+				expect(execFileSync("sh", ["-c", command], { cwd: dir }).length, path).toBe(DEFAULT_MAX_BYTES);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("stops consuming the stream when aborted", async () => {

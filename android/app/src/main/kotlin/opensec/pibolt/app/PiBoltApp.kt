@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import opensec.pibolt.app.cost.SpendStore
 import opensec.pibolt.app.data.DeviceIdentity
+import opensec.pibolt.app.data.DeviceKeyException
 import opensec.pibolt.app.data.Host
 import opensec.pibolt.app.data.HostStore
 import opensec.pibolt.app.data.RecentPrompts
@@ -51,6 +52,10 @@ import opensec.pibolt.protocol.PairingPayload
 import opensec.pibolt.protocol.backend.RemoteBackend
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 
 class PiBoltApp : Application() {
     lateinit var hosts: HostStore
@@ -120,6 +125,11 @@ class PiBoltApp : Application() {
 
     /** Work that outlives any screen, on the main thread (UI-side bookkeeping such as turn durations). */
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _failures = Channel<String>(Channel.CONFLATED)
+
+    /** What the user asked for and did not get, said once by Home or Settings, whichever shows. */
+    val failures: Flow<String> = _failures.receiveAsFlow()
 
     private val live = LiveRegistry<SessionController>(SystemClock::elapsedRealtime)
 
@@ -239,25 +249,47 @@ class PiBoltApp : Application() {
     /** Forget a computer on this phone. The computer still lists the phone until revoked in /remote-control devices. */
     fun forget(hostId: String) {
         if (_remote.value?.hostId == hostId) closeSession()
-        hosts.remove(hostId)
-        recents.forget(hostId)
+        val removed = hosts.remove(hostId)
+        appScope.launch { if (removed.await()) recents.forget(hostId) else notSaved("The computer is still paired") }
+    }
+
+    /** Name a computer on this phone; its own name when [name] is that or blank. */
+    fun rename(hostId: String, name: String) {
+        val saved = hosts.update(hostId) { it.copy(alias = if (name == it.name) "" else name) }
+        appScope.launch { if (!saved.await()) notSaved("The name was not changed") }
+    }
+
+    private fun notSaved(result: String) {
+        _failures.trySend("$result: $NOT_SAVED")
     }
 
     /**
      * This phone's key as the computers list it (`/remote-control devices` shows the first 8 characters of the base64url
-     * public key), so the user can tell which entry to revoke.
+     * public key), so the user can tell which entry to revoke. Null when the key cannot be read.
      */
-    fun deviceKeyId(): String = Base64Url.encode(identity.keyPair().publicKey).take(8)
+    fun deviceKeyId(): String? = try {
+        Base64Url.encode(identity.keyPair().publicKey).take(8)
+    } catch (e: DeviceKeyException) {
+        null
+    }
 
     /**
      * A new device key. No paired computer knows it, so the live session ends and every computer is forgotten on this
-     * phone: each one has to be paired again with a new QR code. Returns the new key's id.
+     * phone: each one has to be paired again with a new QR code. Throws [DeviceKeyException], with nothing changed, when
+     * either cannot be saved.
      */
-    fun resetDeviceKey(): String {
+    suspend fun resetDeviceKey() {
+        // The computers first: with the new key and the old list, the phone would show pairings that no longer work.
+        val paired = hosts.clear().await() ?: throw DeviceKeyException("The device key was not reset: $NOT_SAVED")
+        try {
+            identity.reset()
+        } catch (e: DeviceKeyException) {
+            hosts.restore(paired).await()
+            throw e
+        }
         closeSession()
-        identity.reset()
-        for (host in hosts.hosts.value) hosts.remove(host.id)
-        return deviceKeyId()
+        // A session that connected meanwhile stored its computer again.
+        hosts.clear().await()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -318,5 +350,10 @@ class PiBoltApp : Application() {
     internal fun sessionStopped(controller: SessionController) {
         live.remove(controller)
         if (_remote.value === controller) _remote.value = null
+    }
+
+    companion object {
+        /** Why a change to the paired computers was not made. */
+        const val NOT_SAVED = "the phone could not save it. Its storage may be full."
     }
 }

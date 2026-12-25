@@ -8,6 +8,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -53,6 +54,7 @@ import {
 	markPathIgnoredByCloudSync,
 	normalizePath,
 	pathsEqual,
+	readDirentsByName,
 	resolvePath,
 } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
@@ -361,7 +363,8 @@ function prefixIgnorePattern(line: string, prefix: string): string | null {
 		pattern = pattern.slice(1);
 	}
 
-	if (pattern.startsWith("/")) {
+	// The slash keeps the pattern to its file's folder; below the root, the prefix does.
+	if (prefix && pattern.startsWith("/")) {
 		pattern = pattern.slice(1);
 	}
 
@@ -417,7 +420,7 @@ function listWithIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): D
 	if (!existsSync(dir)) return undefined;
 	let entries: Dirent[];
 	try {
-		entries = readdirSync(dir, { withFileTypes: true });
+		entries = readDirentsByName(dir);
 	} catch {
 		return undefined;
 	}
@@ -849,7 +852,7 @@ function matchesAnyPattern(filePath: string, patterns: string[], baseDir: string
 	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
 
 	return patterns.some((pattern) => {
-		const normalizedPattern = toPosixPath(normalizePath(pattern));
+		const normalizedPattern = normalizePattern(pattern);
 		if (
 			minimatch(rel, normalizedPattern) ||
 			minimatch(name, normalizedPattern) ||
@@ -866,7 +869,8 @@ function matchesAnyPattern(filePath: string, patterns: string[], baseDir: string
 	});
 }
 
-function normalizeExactPattern(pattern: string): string {
+/** A pattern as it is compared with paths relative to the package: without a leading ./ */
+function normalizePattern(pattern: string): string {
 	const normalized = pattern.startsWith("./") || pattern.startsWith(".\\") ? pattern.slice(2) : pattern;
 	return toPosixPath(normalizePath(normalized));
 }
@@ -882,7 +886,7 @@ function matchesAnyExactPattern(filePath: string, patterns: string[], baseDir: s
 	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
 
 	return patterns.some((pattern) => {
-		const normalized = normalizeExactPattern(pattern);
+		const normalized = normalizePattern(pattern);
 		if (normalized === rel || normalized === filePathPosix) {
 			return true;
 		}
@@ -914,6 +918,39 @@ function isEnabledByOverrides(filePath: string, patterns: string[], baseDir: str
 		enabled = false;
 	}
 	return enabled;
+}
+
+/** A git source's host without its port. */
+function getHostname(host: string): string {
+	return host.replace(/:\d+$/, "");
+}
+
+/** The folder name of a git source's host: "host", or "host+port" (Windows does not allow ":" in names). */
+function getHostFolder(host: string): string {
+	return host.replace(/:(\d+)$/, "+$1");
+}
+
+/** What a checkout's "origin" remote points to; undefined without a checkout there or for a remote that is no git URL. */
+function readCheckoutSource(checkoutDir: string): GitSource | undefined {
+	let config: string;
+	try {
+		config = readFileSync(join(checkoutDir, ".git", "config"), "utf-8");
+	} catch {
+		return undefined;
+	}
+	const url = config.match(/^\[remote "origin"\][^[]*?^\s*url\s*=\s*"?(.+?)"?\s*$/m)?.[1];
+	return url === undefined ? undefined : (parseGitUrl(`git:${url}`) ?? undefined);
+}
+
+function isSameRepository(left: GitSource, right: GitSource): boolean {
+	return left.host === right.host && left.path === right.path;
+}
+
+/** Whether the checkout at `checkoutDir` is of the source's path on another port of its host. */
+function isCheckoutOfOtherPort(checkoutDir: string, source: GitSource): boolean {
+	const checkout = readCheckoutSource(checkoutDir);
+	if (!checkout || checkout.host === source.host || checkout.path !== source.path) return false;
+	return getHostname(checkout.host) === getHostname(source.host);
 }
 
 /** A repository or ref that git would read as an option. (Not --end-of-options for that: git 2.24 and later only.) */
@@ -1022,10 +1059,19 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	addSourceToSettings(source: string, options?: PackageMutationOptions): boolean {
+		const settings = options?.local
+			? this.settingsManager.getProjectSettings()
+			: this.settingsManager.getGlobalSettings();
+		return this.addSourceToPackageSettings(source, settings, options);
+	}
+
+	private addSourceToPackageSettings(
+		source: string,
+		currentSettings: Pick<Settings, "packages" | "piBolt">,
+		options?: PackageMutationOptions,
+	): boolean {
 		this.assertPackageMutationOptions(options);
 		const scope: SourceScope = options?.local ? "project" : "user";
-		const currentSettings =
-			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
 		const ownPackages = Array.isArray(currentSettings.piBolt?.packages) ? currentSettings.piBolt.packages : [];
 		const currentPackages = (options?.piBolt ? ownPackages : currentSettings.packages) ?? [];
 		let normalizedSource = this.normalizePackageSourceForSettings(source, scope);
@@ -1353,7 +1399,13 @@ export class DefaultPackageManager implements PackageManager {
 
 	async installAndPersist(source: string, options?: PackageMutationOptions): Promise<void> {
 		await this.install(source, options);
-		this.addSourceToSettings(source, options);
+		// Read again: an install takes a while, and another one may have added its package meanwhile. A file that cannot be
+		// read is reported as for every other setting.
+		const settings = await this.settingsManager
+			.getCurrentPackageSettings(options?.local ? "project" : "global")
+			.catch(() => undefined);
+		if (settings) this.addSourceToPackageSettings(source, settings, options);
+		else this.addSourceToSettings(source, options);
 	}
 
 	async remove(source: string, options?: PackageMutationOptions): Promise<void> {
@@ -1792,7 +1844,18 @@ export class DefaultPackageManager implements PackageManager {
 			const stats = statSync(resolved);
 			if (stats.isFile()) {
 				metadata.baseDir = dirname(resolved);
-				this.addResource(accumulator.extensions, resolved, metadata, true);
+				const patterns = filter?.extensions;
+				if (filter?.autoload === false) {
+					const chosen = applyAutoloadDisabledPatterns([resolved], patterns ?? [], metadata.baseDir);
+					for (const [file, enabled] of chosen) {
+						this.addResource(accumulator.extensions, file, metadata, enabled);
+					}
+					return;
+				}
+				const enabled =
+					patterns === undefined ||
+					(patterns.length > 0 && applyPatterns([resolved], patterns, metadata.baseDir).has(resolved));
+				this.addResource(accumulator.extensions, resolved, metadata, enabled);
 				return;
 			}
 			if (stats.isDirectory()) {
@@ -2486,7 +2549,14 @@ export class DefaultPackageManager implements PackageManager {
 			return;
 		}
 		const args = ["uninstall", source.name, "--prefix", installRoot];
-		if (packageManagerName !== "pnpm") {
+		if (packageManagerName === "pnpm") {
+			// As on install: pnpm otherwise resolves the lockfile again with its own defaults, peers included.
+			args.push(
+				"--config.auto-install-peers=false",
+				"--config.strict-peer-dependencies=false",
+				"--config.strict-dep-builds=false",
+			);
+		} else {
 			args.push("--legacy-peer-deps", "--no-audit", "--no-fund");
 		}
 		await this.runNpmCommandInRoot(installRoot, args, "remove", `npm:${source.name}`);
@@ -2495,6 +2565,7 @@ export class DefaultPackageManager implements PackageManager {
 	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
 		assertGitSourceIsNotAnOption(source);
 		const targetDir = this.getGitInstallPath(source, scope);
+		const moveBack = this.moveCheckoutOfOtherPort(targetDir, source, scope);
 		if (existsSync(targetDir)) {
 			if (source.ref) {
 				await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
@@ -2522,6 +2593,7 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		} catch (error) {
 			rmSync(targetDir, { recursive: true, force: true });
+			moveBack?.();
 			this.pruneEmptyGitParents(targetDir, gitRoot);
 			throw error;
 		}
@@ -2530,7 +2602,7 @@ export class DefaultPackageManager implements PackageManager {
 	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
 		assertGitSourceIsNotAnOption(source);
 		const targetDir = this.getGitInstallPath(source, scope);
-		if (!existsSync(targetDir)) {
+		if (!existsSync(targetDir) || isCheckoutOfOtherPort(targetDir, source)) {
 			await this.installGit(source, scope);
 			return;
 		}
@@ -2660,6 +2732,16 @@ export class DefaultPackageManager implements PackageManager {
 
 	private async removeGit(source: GitSource, scope: SourceScope): Promise<void> {
 		const targetDir = this.getGitInstallPath(source, scope);
+		const checkout = readCheckoutSource(targetDir);
+		if (checkout && !isSameRepository(checkout, source)) {
+			this.emitProgress({
+				type: "progress",
+				action: "remove",
+				source: targetDir,
+				message: `Kept ${targetDir}: it is a checkout of ${checkout.host}/${checkout.path}`,
+			});
+			return;
+		}
 		rmSync(targetDir, { recursive: true, force: true });
 		rmSync(this.getGitUpdateMarkerPath(targetDir), { force: true });
 		this.pruneEmptyGitParents(targetDir, this.getGitInstallRoot(scope));
@@ -2782,15 +2864,50 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private getGitInstallPath(source: GitSource, scope: SourceScope): string {
+		const path = this.getGitCheckoutPath(source, getHostFolder(source.host), scope);
+		const hostname = getHostname(source.host);
+		if (hostname === source.host || existsSync(path)) return path;
+		// Checkouts made before the port was part of the folder name stay where they are: in the folder of the host, which
+		// all its ports shared, or, for a shorthand source, in "host:port".
+		for (const folder of [hostname, source.host]) {
+			const earlier = this.getGitCheckoutPath(source, folder, scope);
+			const checkout = readCheckoutSource(earlier);
+			if (checkout && isSameRepository(checkout, source)) return earlier;
+		}
+		return path;
+	}
+
+	private getGitCheckoutPath(source: GitSource, hostFolder: string, scope: SourceScope): string {
 		if (scope === "temporary") {
 			// Include the ref in the hash so each pinned ref gets its own checkout.
-			return this.getTemporaryDir(`git-${source.host}`, source.path, source.ref);
+			return this.getTemporaryDir(`git-${hostFolder}`, source.path, source.ref);
 		}
 		const installRoot = this.getGitInstallRoot(scope);
 		if (!installRoot) {
 			throw new Error("Missing git install root");
 		}
-		return this.resolveManagedPath(installRoot, source.host, source.path);
+		return this.resolveManagedPath(installRoot, hostFolder, source.path);
+	}
+
+	/**
+	 * Moves the checkout at `targetDir` to its own folder if it is of the same path on another port of the source's host
+	 * (made before the port was part of the folder name), so that the source gets a checkout of its own. Returns what
+	 * moves it back, for when the source cannot be cloned: the package then keeps working from it.
+	 */
+	private moveCheckoutOfOtherPort(targetDir: string, source: GitSource, scope: SourceScope): (() => void) | undefined {
+		const checkout = readCheckoutSource(targetDir);
+		if (!checkout || !isCheckoutOfOtherPort(targetDir, source)) return undefined;
+		const ownDir = this.getGitCheckoutPath({ ...source, host: checkout.host }, getHostFolder(checkout.host), scope);
+		mkdirSync(dirname(ownDir), { recursive: true });
+		renameSync(targetDir, ownDir);
+		const markerPath = this.getGitUpdateMarkerPath(targetDir);
+		const ownMarkerPath = this.getGitUpdateMarkerPath(ownDir);
+		if (existsSync(markerPath)) renameSync(markerPath, ownMarkerPath);
+		return () => {
+			renameSync(ownDir, targetDir);
+			if (existsSync(ownMarkerPath)) renameSync(ownMarkerPath, markerPath);
+			this.pruneEmptyGitParents(ownDir, this.getGitInstallRoot(scope));
+		};
 	}
 
 	private getGitInstallRoot(scope: SourceScope): string | undefined {
@@ -3289,7 +3406,16 @@ export class DefaultPackageManager implements PackageManager {
 		enabled: boolean,
 	): void {
 		if (!path) return;
-		if (!map.has(path)) {
+		const existing = map.get(path);
+		// Packages are added first. A setting that turns off a file of a package has the last word, unless the project
+		// asks for the package and the setting is the user's.
+		const turnsOffPackageFile =
+			existing?.enabled === true &&
+			!enabled &&
+			existing.metadata.origin === "package" &&
+			metadata.origin === "top-level" &&
+			(existing.metadata.scope !== "project" || metadata.scope === "project");
+		if (!existing || turnsOffPackageFile) {
 			map.set(path, { metadata, enabled });
 		}
 	}
@@ -3353,19 +3479,19 @@ export class DefaultPackageManager implements PackageManager {
 	private spawnCaptureCommand(
 		command: string,
 		args: string[],
-		options?: { cwd?: string },
+		options?: { cwd?: string; env?: Record<string, string> },
 	): ChildProcessByStdio<null, Readable, Readable> {
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: getNonInteractiveGitEnv(getEnv()),
+			env: getNonInteractiveGitEnv(options?.env ? { ...getEnv(), ...options.env } : getEnv()),
 		});
 	}
 
 	private runCommandCapture(
 		command: string,
 		args: string[],
-		options?: { cwd?: string; timeoutMs?: number },
+		options?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
 	): Promise<string> {
 		return new Promise((resolvePromise, reject) => {
 			const child = this.spawnCaptureCommand(command, args, options);

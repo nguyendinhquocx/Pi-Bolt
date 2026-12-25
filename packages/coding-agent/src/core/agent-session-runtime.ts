@@ -1,5 +1,5 @@
 import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
-import { basename, join, parse } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { pathsEqual, resolvePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
@@ -11,8 +11,8 @@ import type {
 } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
-import { assertSessionCwdExists } from "./session-cwd.ts";
-import { SessionManager } from "./session-manager.ts";
+import { assertSessionCwdExists, MissingSessionCwdError } from "./session-cwd.ts";
+import { getDefaultSessionDir, readSessionCwd, SessionManager } from "./session-manager.ts";
 import { collectSettingsDiagnostics } from "./settings-diagnostics.ts";
 
 /**
@@ -54,6 +54,14 @@ export class SessionImportFileNotFoundError extends Error {
 		super(`File not found: ${filePath}`);
 		this.name = "SessionImportFileNotFoundError";
 		this.filePath = filePath;
+	}
+}
+
+/** Thrown when a file cannot be imported: the current session goes on as it was. */
+export class SessionImportError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "SessionImportError";
 	}
 }
 
@@ -227,12 +235,16 @@ export class AgentSessionRuntime {
 		}
 	}
 
-	private async finishSessionReplacement(withSession?: (ctx: ReplacedSessionContext) => Promise<void>): Promise<void> {
-		if (this.rebindSession) {
-			await this.rebindSession(this.session);
+	/** `session`: the one the replacement made. Another replacement may have taken its place while an extension's setup ran. */
+	private async finishSessionReplacement(
+		withSession?: (ctx: ReplacedSessionContext) => Promise<void>,
+		session = this.session,
+	): Promise<void> {
+		if (this.rebindSession && session === this.session) {
+			await this.rebindSession(session);
 		}
 		if (withSession) {
-			await withSession(this.session.createReplacedSessionContext());
+			await withSession(session.createReplacedSessionContext());
 		}
 	}
 
@@ -250,13 +262,15 @@ export class AgentSessionRuntime {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
-		const sessionManager = SessionManager.open(
-			sessionPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			options?.cwdOverride,
-		);
+		const sessionDir = this.session.sessionManager.getCustomSessionDir();
+		let sessionManager = SessionManager.open(sessionPath, sessionDir, options?.cwdOverride);
 		assertSessionCwdExists(sessionManager, this.cwd);
-		await this.teardownCurrent("resume", sessionManager.getSessionFile());
+		const resumedFile = sessionManager.getSessionFile();
+		await this.teardownCurrent("resume", resumedFile);
+		// The session in use, resumed: what it wrote while it ended (an interrupted answer, extensions' entries) belongs to it.
+		if (resumedFile && previousSessionFile && pathsEqual(resumedFile, previousSessionFile)) {
+			sessionManager = SessionManager.open(sessionPath, sessionDir, options?.cwdOverride);
+		}
 		this.apply(
 			await this.createRuntime({
 				cwd: sessionManager.getCwd(),
@@ -298,11 +312,12 @@ export class AgentSessionRuntime {
 				sessionStartEvent: { type: "session_start", reason: "new", previousSessionFile },
 			}),
 		);
+		const { session } = this;
 		if (options?.setup) {
-			await options.setup(this.session.sessionManager);
-			this.session.refreshContext();
+			await options.setup(session.sessionManager);
+			session.refreshContext();
 		}
-		await this.finishSessionReplacement(options?.withSession);
+		await this.finishSessionReplacement(options?.withSession, session);
 		return { cancelled: false };
 	}
 
@@ -398,11 +413,26 @@ export class AgentSessionRuntime {
 	}
 
 	/**
-	 * Import a session JSONL file and switch runtime state to the imported session.
+	 * The folder an imported session is kept in: the custom session directory, else the default one of the directory it runs
+	 * in, where that project's sessions are looked for.
+	 */
+	private importDir(source: string, cwdOverride: string | undefined): string {
+		const current = this.session.sessionManager;
+		const custom = current.getCustomSessionDir();
+		if (custom) return custom;
+		if (pathsEqual(dirname(source), current.getSessionDir())) return current.getSessionDir();
+		const cwd = cwdOverride ?? readSessionCwd(source);
+		return getDefaultSessionDir(cwd && existsSync(cwd) ? cwd : this.cwd);
+	}
+
+	/**
+	 * Import a session JSONL file and switch runtime state to the imported session. The session continues in a copy in
+	 * the session directory, or in memory when the current session is not saved (`--no-session`).
 	 *
 	 * @returns `{ cancelled: true }` when cancelled by `session_before_switch`, otherwise `{ cancelled: false }`.
 	 * @throws {SessionImportFileNotFoundError} When the input path does not exist.
 	 * @throws {MissingSessionCwdError} When the imported session cwd cannot be resolved and no override is provided.
+	 * @throws {SessionImportError} When the file is no session, or cannot be read or copied.
 	 */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
 		const resolvedPath = resolvePath(inputPath);
@@ -410,18 +440,26 @@ export class AgentSessionRuntime {
 			throw new SessionImportFileNotFoundError(resolvedPath);
 		}
 
-		const sessionDir = this.session.sessionManager.getSessionDir();
-		if (!existsSync(sessionDir)) {
-			mkdirSync(sessionDir, { recursive: true });
-		}
+		const persisted = this.session.sessionManager.isPersisted();
+		let destinationPath = resolvedPath;
+		if (persisted) {
+			let sessionDir: string;
+			try {
+				sessionDir = this.importDir(resolvedPath, cwdOverride);
+				if (!existsSync(sessionDir)) mkdirSync(sessionDir, { recursive: true });
+			} catch (error) {
+				throw new SessionImportError(error);
+			}
 
-		let destinationPath = join(sessionDir, basename(resolvedPath));
-		const sourceAlreadyStored = pathsEqual(destinationPath, resolvedPath);
-		if (!sourceAlreadyStored) {
-			const { name, ext } = parse(destinationPath);
-			let suffix = 1;
-			while (existsSync(destinationPath)) {
-				destinationPath = join(sessionDir, `${name}-${suffix++}${ext}`);
+			// (Sessions are looked for by the extension, which a download can have lost: `session.jsonl.txt`.)
+			const fileName = basename(resolvedPath);
+			destinationPath = join(sessionDir, fileName.endsWith(".jsonl") ? fileName : `${fileName}.jsonl`);
+			if (!pathsEqual(destinationPath, resolvedPath)) {
+				const { name, ext } = parse(destinationPath);
+				let suffix = 1;
+				while (existsSync(destinationPath)) {
+					destinationPath = join(sessionDir, `${name}-${suffix++}${ext}`);
+				}
 			}
 		}
 		const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
@@ -430,23 +468,29 @@ export class AgentSessionRuntime {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
-		if (!sourceAlreadyStored) {
-			copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
-		}
-
-		const sessionManager = SessionManager.open(
-			destinationPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			cwdOverride,
-		);
+		const customSessionDir = this.session.sessionManager.getCustomSessionDir();
+		let sessionManager: SessionManager;
+		let copied = false;
 		try {
-			assertSessionCwdExists(sessionManager, this.cwd);
+			if (!pathsEqual(destinationPath, resolvedPath)) {
+				copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
+				copied = true;
+			}
+			const imported = persisted
+				? SessionManager.open(destinationPath, customSessionDir, cwdOverride)
+				: SessionManager.read(destinationPath, cwdOverride);
+			assertSessionCwdExists({ getCwd: () => imported.getCwd(), getSessionFile: () => destinationPath }, this.cwd);
+			sessionManager = imported;
 		} catch (error) {
 			// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file.
-			if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
-			throw error;
+			if (copied) rmSync(destinationPath, { force: true });
+			throw error instanceof MissingSessionCwdError ? error : new SessionImportError(error);
 		}
 		await this.teardownCurrent("resume", sessionManager.getSessionFile());
+		// The session in use, imported: what it wrote while it ended belongs to it, as in switchSession().
+		if (previousSessionFile && pathsEqual(destinationPath, previousSessionFile)) {
+			sessionManager = SessionManager.open(destinationPath, customSessionDir, cwdOverride);
+		}
 		this.apply(
 			await this.createRuntime({
 				cwd: sessionManager.getCwd(),
@@ -466,6 +510,7 @@ export class AgentSessionRuntime {
 	 * the login (#11692).
 	 */
 	async dispose(): Promise<void> {
+		this.session.markClosing();
 		await this.session.abort();
 		await emitSessionShutdownEvent(this.session.extensionRunner, {
 			type: "session_shutdown",

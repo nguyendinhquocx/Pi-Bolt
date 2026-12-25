@@ -39,7 +39,7 @@ import { ModelRuntime } from "./core/model-runtime.ts";
 import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { DefaultResourceLoader, formatPackageInstallWarning, isBuiltinExtension } from "./core/resource-loader.ts";
-import { SettingsManager } from "./core/settings-manager.ts";
+import { SettingsManager, type SettingsScope } from "./core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import {
 	isPiBoltChannel,
@@ -349,7 +349,8 @@ interface PackageCommandOptions {
 	channel?: PiBoltChannel;
 }
 
-function reportSettingsErrors(settingsManager: SettingsManager, context: string): void {
+/** Prints the settings errors since the last call as warnings. Returns the settings files they are about. */
+function reportSettingsErrors(settingsManager: SettingsManager, context: string): Set<SettingsScope> {
 	const errors = settingsManager.drainErrors();
 	for (const { scope, error } of errors) {
 		console.error(chalk.yellow(`Warning (${context}, ${scope} settings): ${error.message}`));
@@ -357,6 +358,7 @@ function reportSettingsErrors(settingsManager: SettingsManager, context: string)
 			console.error(chalk.dim(error.stack));
 		}
 	}
+	return new Set(errors.map(({ scope }) => scope));
 }
 
 function getPackageCommandUsage(command: PackageCommand): string {
@@ -658,6 +660,9 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			}
 			if (source) {
 				conflictingOptions = conflictingOptions ?? "--models cannot be combined with a positional source";
+			}
+			if (channel) {
+				conflictingOptions = conflictingOptions ?? "--models cannot be combined with --channel";
 			}
 			updateTarget = { type: "models" };
 		} else if (extensionFlagSource) {
@@ -1080,7 +1085,8 @@ async function runSelfUpdate(command: SelfUpdateCommand): Promise<void> {
 
 /** Run the user-configured self-update command, then report the version installed on disk. */
 async function runConfiguredSelfUpdate(argv: string[], plan: SelfUpdatePlan): Promise<void> {
-	const command = makeConfiguredSelfUpdateCommand(argv, plan);
+	// (Pi-Bolt: the release is Pi-Bolt's, and so is the package of that version; Pi's package with it would be another Pi.)
+	const command = makeConfiguredSelfUpdateCommand(argv, PIBOLT ? { ...plan, packageName: "pi-bolt" } : plan);
 	if (plan.note) {
 		printSelfUpdateNote(plan.note);
 	}
@@ -1098,26 +1104,35 @@ async function runConfiguredSelfUpdate(argv: string[], plan: SelfUpdatePlan): Pr
 	const installedVersion =
 		change?.kind === "updated" && change.version === plan.version ? change.version : readVersionOnPath();
 	if (installedVersion === plan.version) {
-		console.log(chalk.green(`Updated ${APP_NAME} from ${VERSION} to ${plan.version}`));
+		console.log(
+			chalk.green(
+				PIBOLT
+					? `Updated Pi-Bolt from ${PIBOLT.version} to ${plan.version}`
+					: `Updated ${APP_NAME} from ${VERSION} to ${plan.version}`,
+			),
+		);
 		return;
 	}
 	console.log(
 		chalk.yellow(
-			`Ran ${command.display}, but \`${APP_NAME} --version\` reports ${installedVersion ?? "no version"}, not ${plan.version}.`,
+			`Ran ${command.display}, but \`${COMMAND_NAME} --version\` reports ${installedVersion ?? "no version"}, not ${plan.version}.`,
 		),
 	);
 }
 
-/** Version printed by `pi --version` as resolved from PATH, the pi the user runs next. */
+/** Version printed by `pi --version` (Pi-Bolt: its own in `pi-bolt --version`) as resolved from PATH, the one the user runs next. */
 function readVersionOnPath(): string | undefined {
 	// PI_PACKAGE_DIR points at this installation and would make the new pi report the old version.
 	const { PI_PACKAGE_DIR: _, ...env } = process.env;
-	const result = spawnProcessSync(APP_NAME, ["--version"], {
+	const result = spawnProcessSync(COMMAND_NAME, ["--version"], {
 		encoding: "utf-8",
 		stdio: ["ignore", "pipe", "pipe"],
 		env,
 	});
-	return result.status === 0 ? result.stdout.trim() || undefined : undefined;
+	if (result.status !== 0) return undefined;
+	// ("Pi-Bolt 1.5.0, Pi 1.10.0, linux-x64, JIT off")
+	if (PIBOLT) return /Pi-Bolt (\d+\.\d+\.\d+)/.exec(result.stdout)?.[1];
+	return result.stdout.trim() || undefined;
 }
 
 /**
@@ -1461,7 +1476,7 @@ export async function handlePackageCommand(
 		process.exitCode = 1;
 		return true;
 	}
-	reportSettingsErrors(settingsManager, "package command");
+	const unreadableSettings = reportSettingsErrors(settingsManager, "package command");
 	const selfUpdateNpmCommand = settingsManager.getGlobalSettings().npmCommand;
 
 	const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
@@ -1481,13 +1496,28 @@ export async function handlePackageCommand(
 		}
 	});
 
+	const packageListScope: SettingsScope = options.local ? "project" : "global";
+	// main() exits right after a package command; queued settings writes (one per list) must land first.
+	// A settings file that could not be read is never written.
+	const packageListSaved = async (): Promise<boolean> => {
+		await settingsManager.flush();
+		const failed = reportSettingsErrors(settingsManager, "package command");
+		return !failed.has(packageListScope) && !unreadableSettings.has(packageListScope);
+	};
+
 	try {
 		switch (options.command) {
 			case "install":
 				await packageManager.installAndPersist(source!, { local: options.local, piBolt: options.piBolt });
-				// main() exits right after a package command; queued settings writes (one per list) must land first.
-				await settingsManager.flush();
-				reportSettingsErrors(settingsManager, "package command");
+				if (!(await packageListSaved())) {
+					console.error(
+						chalk.red(
+							`Error: ${source} was not added to the ${packageListScope} settings, see the warning above`,
+						),
+					);
+					process.exitCode = 1;
+					return true;
+				}
 				console.log(chalk.green(`Installed ${source}`));
 				return true;
 
@@ -1496,10 +1526,18 @@ export async function handlePackageCommand(
 					local: options.local,
 					piBolt: options.piBolt,
 				});
-				await settingsManager.flush();
-				reportSettingsErrors(settingsManager, "package command");
+				const saved = await packageListSaved();
 				if (!removed) {
 					console.error(chalk.red(`No matching package found for ${source}`));
+					process.exitCode = 1;
+					return true;
+				}
+				if (!saved) {
+					console.error(
+						chalk.red(
+							`Error: ${source} was not removed from the ${packageListScope} settings, see the warning above`,
+						),
+					);
 					process.exitCode = 1;
 					return true;
 				}
@@ -1587,6 +1625,13 @@ export async function handlePackageCommand(
 						return true;
 					}
 					console.log(chalk.dim(`Release channel: ${options.channel}`));
+					if (options.channel === "beta" && piBoltInstallMethod() === "npm") {
+						console.log(
+							chalk.yellow(
+								`The npm package has stable releases only. For pre-releases, use the installer: ${PIBOLT_INSTALL_COMMAND}`,
+							),
+						);
+					}
 				}
 				if (updateTargetIncludesSelf(target)) {
 					const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(

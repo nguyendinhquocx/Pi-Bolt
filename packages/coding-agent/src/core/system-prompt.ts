@@ -115,8 +115,9 @@ function buildRules(
 
 	const hasBash = selectedTools.includes("bash");
 	const hasPowerShell = selectedTools.includes("powershell");
-	const hasGrep = selectedTools.includes("grep");
-	const hasFind = selectedTools.includes("find");
+	// (ffgrep and fffind: FFF's, which Pi-Bolt's defaults leave grep and find out for, settings-manager.ts.)
+	const hasGrep = selectedTools.includes("grep") || selectedTools.includes("ffgrep");
+	const hasFind = selectedTools.includes("find") || selectedTools.includes("fffind");
 	const hasLs = selectedTools.includes("ls");
 
 	if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs) {
@@ -130,7 +131,8 @@ function buildRules(
 	}
 
 	for (const name of selectedTools) {
-		for (const rule of toolGuidelines[name] ?? []) addRule(rule);
+		// (Own names only: a tool can be named like a property every object inherits, such as toString.)
+		if (Object.hasOwn(toolGuidelines, name)) for (const rule of toolGuidelines[name]) addRule(rule);
 	}
 	for (const rule of promptGuidelines) addRule(rule);
 	addRule("Be concise in your responses");
@@ -316,7 +318,7 @@ function buildSystemPromptSectionsUncached(
 		promptSections.preamble = PIBOLT
 			? "You are a coding assistant running inside Pi-Bolt, a build of pi (a coding agent harness) compiled ahead of time. Help users inspect files, run commands, and modify code."
 			: "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
-		const visibleTools = declaredTools.filter((name) => !!toolSnippets[name]);
+		const visibleTools = declaredTools.filter((name) => Object.hasOwn(toolSnippets, name) && !!toolSnippets[name]);
 		const tools =
 			visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
 		promptSections.tools = `${tools}\n\nAdditional tools may be available.`;

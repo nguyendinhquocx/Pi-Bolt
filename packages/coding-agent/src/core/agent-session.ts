@@ -15,6 +15,7 @@
 
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -32,13 +33,7 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import {
-	contentText,
-	getCurrentSystemMessage,
-	getCurrentSystemSections,
-	getCurrentTools,
-	retryDelayMs,
-} from "@earendil-works/pi-ai";
+import { contentText, getCurrentSystemSections, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
 import type {
 	Api,
 	AssistantMessage,
@@ -60,6 +55,7 @@ import {
 	isContextOverflow,
 	isRecoverableLength,
 	isRetryableAssistantError,
+	keepsLaterSystemMessages,
 	modelsAreEqual,
 	type RetryCallbacks,
 	resetApiProviders,
@@ -134,11 +130,12 @@ import type { ViewChannel } from "./mobile-ui/host.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
-import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import { expandPromptTemplate, type PromptTemplate, splitSlashCommand } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
+	type CompactionEntry,
 	type ContextEditEntry,
 	type SessionEntry,
 	SessionManager,
@@ -192,6 +189,16 @@ function* retainedContentStrings(messages: readonly AgentMessage[]): Iterable<st
 			}
 		}
 	}
+}
+
+function isImageBlock(block: { type: string }): boolean {
+	return block.type === "image";
+}
+
+/** Whether a tool result holds an image. Throws on content that is not a list of blocks, as an untyped extension tool can return. */
+function hasImageBlock(content: ToolResultMessage["content"]): boolean {
+	if (!Array.isArray(content)) throw new Error("Tool result content is not an array of content blocks");
+	return content.some(isImageBlock);
 }
 
 /** Mark `streamFn` as resolving auth through `modelRuntime` on its own. */
@@ -402,12 +409,19 @@ export interface PromptOptions {
 	expandPromptTemplates?: boolean;
 	/** Image attachments */
 	images?: ImageContent[];
+	/** Text of attached files and piped input. It goes before the prompt, once a skill command or template is expanded. */
+	attachedText?: string;
 	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
+	/**
+	 * Internal hook used by RPC mode. A prompt sent while `agent_settled` is handled starts afterwards, when prompt() has
+	 * returned already: this gets its rejection.
+	 */
+	onDeferredError?: (error: Error) => void;
 }
 
 /** Options for model/thinking mutations. */
@@ -550,6 +564,39 @@ function getCachedBuiltinToolDefinitions(
 	return created;
 }
 
+/**
+ * The messages with the first system message in front of what extensions added before the first prompt: providers take
+ * the prompt and the initial tools from the leading message only (#11157). A transcript whose first system message
+ * comes after a response keeps its order.
+ */
+function withSystemMessageFirst(messages: AgentMessage[]): AgentMessage[] {
+	if (messages.length === 0 || messages[0].role === "system") return messages;
+	const index = messages.findIndex((message) => message.role === "system" || message.role === "assistant");
+	if (index < 0 || messages[index].role !== "system") return messages;
+	return [messages[index], ...messages.slice(0, index), ...messages.slice(index + 1)];
+}
+
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((name, index) => name === right[index]);
+}
+
+/** Each system message's tool changes without its text, one object per message so that requests can reuse conversions. */
+const toolChangesByMessage = new WeakMap<SystemMessage, SystemMessage>();
+
+function toolChangesOf(message: SystemMessage): SystemMessage | undefined {
+	if (!message.toolsAdded?.length && !message.toolsRemoved?.length) return undefined;
+	let changes = toolChangesByMessage.get(message);
+	if (!changes) {
+		const { sections: _sections, ...rest } = message;
+		changes = { ...rest, content: "" };
+		toolChangesByMessage.set(message, changes);
+	}
+	return changes;
+}
+
+/** A user message in the agent's queue, with its text as it was queued. Two messages can have the same text. */
+type QueuedUserMessage = { message: UserMessage; text: string };
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -564,14 +611,16 @@ export class AgentSession {
 	private _promptPreflightCount = 0;
 	/** Calls of abort(), so a prompt can tell that an abort came while it was checked. */
 	private _abortCount = 0;
+	/** Runs started, so input can tell that the run it was meant for has ended. */
+	private _runCount = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private _steeringMessages: string[] = [];
+	private _steeringMessages: QueuedUserMessage[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private _followUpMessages: string[] = [];
+	private _followUpMessages: QueuedUserMessage[] = [];
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -593,6 +642,7 @@ export class AgentSession {
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
+	private _isReloading = false;
 
 	// Retry state
 	private _retryAbortController: AbortController | undefined = undefined;
@@ -602,8 +652,18 @@ export class AgentSession {
 	 * retry is routed with it as `failed`, since the context no longer contains it.
 	 */
 	private _failedResponse: AssistantMessage | undefined;
+	/** The model that was selected when the latest request was prepared. */
+	private _requestSelection: Model<any> | undefined;
+	/** A retry was cancelled: what is queued starts the next run, without sending the failed request again. */
+	private _retryCancelled = false;
 	private _contextEstimate:
-		| { sessionManager: SessionManager; revision: number; tokens: number; knownAfterCompaction: boolean }
+		| {
+				sessionManager: SessionManager;
+				revision: number;
+				keepsSystemMessages: boolean;
+				tokens: number;
+				knownAfterCompaction: boolean;
+		  }
 		| undefined;
 
 	// Bash execution state
@@ -621,6 +681,11 @@ export class AgentSession {
 	private _abortDuringBeforeSettle = false;
 	private _isEmittingAgentSettled = false;
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
+	private readonly _extensionSends = new Set<Promise<void>>();
+	/** Runs asked for while compaction or branch summarization ran; they start when it ends. */
+	private readonly _deferredCompactionActions: Array<() => Promise<void>> = [];
+	/** `abort()` calls still waiting for the session to settle. Meanwhile no run is deferred. */
+	private _pendingAborts = 0;
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
@@ -969,17 +1034,8 @@ export class AgentSession {
 		const runner = this._extensionRunner;
 		const hasHook = runner.hasHandlers("tool_result");
 		if (!hasHook) {
-			const content = result.content;
-			let hasImage = false;
-			if (content) {
-				for (let i = 0; i < content.length; i++) {
-					if (content[i]?.type === "image") {
-						hasImage = true;
-						break;
-					}
-				}
-			}
-			if (!hasImage) {
+			// (What this throws gives the call an error result, instead of a stored message no later request can be built from.)
+			if (!result.content || !hasImageBlock(result.content)) {
 				return Promise.resolve(undefined);
 			}
 		}
@@ -1012,13 +1068,7 @@ export class AgentSession {
 
 		const content = hookResult?.content ?? result.content ?? [];
 		// Runs after the extension hook so images injected or replaced by extensions are normalized too.
-		let hasImage = false;
-		for (let i = 0; i < content.length; i++) {
-			if (content[i]?.type === "image") {
-				hasImage = true;
-				break;
-			}
-		}
+		const hasImage = hasImageBlock(content);
 		const resizeOptions = hasImage ? this._limitsModel()?.inputLimits?.images?.resize : undefined;
 		const normalizedContent = hasImage
 			? await normalizeToolResultImages(content, {
@@ -1090,7 +1140,7 @@ export class AgentSession {
 	private _exceedsCompactionThreshold(model: Model<any>): boolean {
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
-			this._contextTokenEstimate().tokens,
+			this._contextTokenEstimate(model).tokens,
 			model.contextWindow,
 			this.settingsManager.getCompactionSettings(this.model, model.contextWindow),
 		);
@@ -1100,17 +1150,29 @@ export class AgentSession {
 	 * The context size estimate of the current projection, kept until the projection changes: the compaction check
 	 * runs before every request and the footer asks after every entry, and both can use the same estimate.
 	 * `knownAfterCompaction` is false when the latest compaction has no projected assistant response with usage after it
-	 * (the size is unknown until the next response).
+	 * (the size is unknown until the next response). `model` is the one whose requests hold the projection.
 	 */
-	private _contextTokenEstimate(): { tokens: number; knownAfterCompaction: boolean } {
+	private _contextTokenEstimate(model: Model<Api> | undefined): { tokens: number; knownAfterCompaction: boolean } {
 		const sessionManager = this.sessionManager;
 		const revision = sessionManager.getProjectionRevision();
+		const keepsSystemMessages = model !== undefined && keepsLaterSystemMessages(model);
 		const cached = this._contextEstimate;
-		if (cached && cached.sessionManager === sessionManager && cached.revision === revision) return cached;
+		if (
+			cached &&
+			cached.sessionManager === sessionManager &&
+			cached.revision === revision &&
+			cached.keepsSystemMessages === keepsSystemMessages
+		) {
+			return cached;
+		}
 
 		const projection = sessionManager.peekSessionProjection();
-		const usage = estimateSessionContextUsage(projection.messages, sessionManager.getProjectionUsageBoundaries());
-		this._contextEstimate = { sessionManager, revision, ...usage };
+		const usage = estimateSessionContextUsage(
+			projection.messages,
+			sessionManager.getProjectionUsageBoundaries(),
+			keepsSystemMessages,
+		);
+		this._contextEstimate = { sessionManager, revision, keepsSystemMessages, ...usage };
 		return this._contextEstimate;
 	}
 
@@ -1166,6 +1228,7 @@ export class AgentSession {
 			}
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
+			this._requestSelection = this.agent.state.model;
 			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
@@ -1229,7 +1292,7 @@ export class AgentSession {
 				toolResultEntryIds,
 				outcome: this._lastActivityOutcome,
 			},
-			(entries) => this._buildBoundaryContext(entries, "turn_end"),
+			this._boundaryContextBuilder("turn_end"),
 		);
 		this._commitBoundaryDrafts(boundary.entries);
 		if (boundary.continue && !this._buildBoundaryContext([], "turn_end").canContinue) {
@@ -1387,6 +1450,7 @@ export class AgentSession {
 					const tokensBefore = estimateProjectedContextTokens(
 						manager.buildSessionProjection(),
 						manager.getBranch(),
+						this.model && keepsLaterSystemMessages(this.model),
 					).tokens;
 					entryId = manager.appendCompaction(
 						draft.summary,
@@ -1415,6 +1479,31 @@ export class AgentSession {
 
 	private _getPendingBoundaryMessages(): AgentMessage[] {
 		return [...this.agent.peekQueuedMessages(), ...this._pendingCustomMessages];
+	}
+
+	/** Builds the boundary contexts of one dispatch. While nothing changed the session or its queues, the last one is given again. */
+	private _boundaryContextBuilder(
+		boundary: "turn_end" | "agent_before_settle",
+	): (drafts: SessionBoundaryDraft[]) => BoundaryContextPreview {
+		let last: BoundaryContextPreview | undefined;
+		let lastRevision = -1;
+		return (drafts) => {
+			if (drafts.length) return this._buildBoundaryContext(drafts, boundary);
+			const revision = this.sessionManager.getProjectionRevision();
+			if (last && revision === lastRevision) {
+				const { pendingMessages } = last;
+				const pending = this._getPendingBoundaryMessages();
+				if (
+					pending.length === pendingMessages.length &&
+					pending.every((message, index) => message === pendingMessages[index])
+				) {
+					return last;
+				}
+			}
+			last = this._buildBoundaryContext(drafts, boundary);
+			lastRevision = revision;
+			return last;
+		};
 	}
 
 	private _buildBoundaryContext(
@@ -1469,8 +1558,8 @@ export class AgentSession {
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
+			steering: this._steeringMessages.map((queued) => queued.text),
+			followUp: this._followUpMessages.map((queued) => queued.text),
 		});
 	}
 
@@ -1490,6 +1579,18 @@ export class AgentSession {
 	}
 
 	private _resolveIdleWaitIfIdle(): void {
+		// Before the idle waiters are released, so waitForIdle() covers these runs.
+		if (this._deferredCompactionActions.length > 0 && this.isIdle) {
+			for (const action of this._deferredCompactionActions.splice(0)) {
+				action().catch((error) => {
+					this._extensionRunner.emitError({
+						extensionPath: "<runtime>",
+						event: "send_message",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			}
+		}
 		if (!this.isIdle || !this._resolveIdleWait) {
 			return;
 		}
@@ -1503,24 +1604,27 @@ export class AgentSession {
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
+		// Whoever waits for the session goes on, whatever fails.
+		const errors: unknown[] = [];
 		try {
 			const aborted = this._agentRunAbortRequested;
 			await this._extensionRunner.emit({ type: "agent_settled", aborted });
 			this._emit({ type: "agent_settled", aborted });
-		} finally {
-			this._isEmittingAgentSettled = false;
+		} catch (error) {
+			errors.push(error);
 		}
+		this._isEmittingAgentSettled = false;
 
-		const deferred = this._deferredSettledActions.splice(0);
-		if (deferred.length > 0) {
+		// One that is refused does not take the ones after it along.
+		for (const action of this._deferredSettledActions.splice(0)) {
 			try {
-				for (const action of deferred) await action();
-			} finally {
-				this._resolveIdleWaitIfIdle();
+				await action();
+			} catch (error) {
+				errors.push(error);
 			}
-			return;
 		}
 		this._resolveIdleWaitIfIdle();
+		if (errors.length > 0) throw errors[0];
 	}
 
 	/**
@@ -1573,15 +1677,15 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempts = 0;
-			const messageText = contentText(event.message.content, "");
+			const message = event.message;
 			// Check steering queue first
-			const steeringIndex = this._steeringMessages.indexOf(messageText);
+			const steeringIndex = this._steeringMessages.findIndex((queued) => queued.message === message);
 			if (steeringIndex !== -1) {
 				this._steeringMessages.splice(steeringIndex, 1);
 				this._emitQueueUpdate();
 			} else {
 				// Check follow-up queue
-				const followUpIndex = this._followUpMessages.indexOf(messageText);
+				const followUpIndex = this._followUpMessages.findIndex((queued) => queued.message === message);
 				if (followUpIndex !== -1) {
 					this._followUpMessages.splice(followUpIndex, 1);
 					this._emitQueueUpdate();
@@ -1636,13 +1740,22 @@ export class AgentSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
+				// A model selected while this response was on its way stays the branch's selection.
+				const requestSelection = this._requestSelection;
+				this._requestSelection = undefined;
+				const model = this.model;
+				if (requestSelection && model && !modelsAreEqual(requestSelection, model)) {
+					this.sessionManager.appendModelChange(model.provider, model.id);
+				}
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempts = 0;
 				}
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
+				if (assistantMsg.stopReason === "aborted") {
+					this._finishCancelledRetry();
+				} else if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
@@ -1705,11 +1818,11 @@ export class AgentSession {
 	}
 
 	/**
-	 * Persistently omit a failed attempt and its tool results from model context. Results are
-	 * found in the projected context, so the pair stays together whether the attempt comes from
-	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
+	 * The entries of a failed attempt and its tool results. Results are found in the projected
+	 * context, so the pair stays together whether the attempt comes from the current run or a
+	 * resumed session. An unpaired result fails the next request (#11227).
 	 */
-	private _omitRecoveryAttempt(message: AssistantMessage): void {
+	private _recoveryAttemptEntryIds(message: AssistantMessage): string[] {
 		const toolCallIds = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
 		// A context edit replaces the projected copy, so match it by source entry as well.
 		const entryId = this._findPersistedMessageEntryId(message);
@@ -1730,8 +1843,25 @@ export class AgentSession {
 		if (unresolvedProjectedTarget) {
 			throw new Error("Cannot persist recovery omission because a projected message has no source entry");
 		}
-		for (const targetId of targetIds) {
-			if (!targetId) continue;
+		return targetIds.filter((targetId) => targetId !== undefined);
+	}
+
+	/** The current branch as it is once the context edits of _omitRecoveryAttempt() are appended. */
+	private _branchWithout(entryIds: readonly string[]): SessionEntry[] {
+		const branch = this.sessionManager.getBranch();
+		const timestamp = new Date().toISOString();
+		let parentId = this.sessionManager.getLeafId();
+		for (const targetId of entryIds) {
+			const id = `omit-${targetId}`;
+			branch.push({ type: "context_edit", id, parentId, timestamp, targetId, replacement: null });
+			parentId = id;
+		}
+		return branch;
+	}
+
+	/** Persistently omit a failed attempt, the entries _recoveryAttemptEntryIds() gives, from model context. */
+	private _omitRecoveryAttempt(entryIds: readonly string[]): void {
+		for (const targetId of entryIds) {
 			const editId = this.sessionManager.appendContextEdit(targetId, null);
 			const entry = this.sessionManager.getEntry(editId);
 			if (entry) this._emit({ type: "entry_appended", entry });
@@ -1894,6 +2024,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._disposed = true;
+		this._deferredCompactionActions.length = 0;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1907,7 +2038,8 @@ export class AgentSession {
 		this._extensionRunner.invalidate(
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
-		this._extensionErrorUnsubscriber?.();
+		this._modelRuntime.releaseVirtualModels(this._extensionRunner);
+		// The runner keeps its error listener: a command that replaced the session is still running and reports its errors there.
 		this._extensionErrorUnsubscriber = undefined;
 		this._extensionErrorListener = undefined;
 		this._extensionUIContext = undefined;
@@ -2439,15 +2571,28 @@ export class AgentSession {
 		this.agent.transformContext = async (messages, signal) => {
 			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
 			const forced = this._runSystemPromptOptions?.forceSystemPrompt;
-			if (forced === undefined) return transformed;
-			const current = getCurrentSystemMessage(transformed);
+			if (forced === undefined) return withSystemMessageFirst(transformed);
+			// The forced text replaces the prompt; tool changes stay where they were made, so that the initial tool
+			// list, and the cached prefix with it, stays the same (#10489).
+			let initial: SystemMessage | undefined;
+			const rest: AgentMessage[] = [];
+			for (const message of transformed) {
+				if (message.role !== "system") {
+					rest.push(message);
+				} else if (!initial) {
+					initial = message;
+				} else {
+					const changes = toolChangesOf(message);
+					if (changes) rest.push(changes);
+				}
+			}
 			const head: SystemMessage = {
 				role: "system",
 				content: forced,
-				...(current?.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
-				timestamp: current?.timestamp ?? Date.now(),
+				...(initial?.toolsAdded ? { toolsAdded: initial.toolsAdded } : {}),
+				timestamp: initial?.timestamp ?? Date.now(),
 			};
-			return [head, ...transformed.filter((message) => message.role !== "system")];
+			return [head, ...rest];
 		};
 	}
 
@@ -2510,26 +2655,32 @@ export class AgentSession {
 			throw new Error("Session has been disposed");
 		}
 		this._isAgentRunActive = true;
+		this._runCount++;
 		this._agentRunAbortRequested = false;
+		this._retryCancelled = false;
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
-		} catch (error) {
-			this._isAgentRunActive = false;
+			// Messages held while the run was starting go before its starting messages, as they would
+			// have while idle. No run exists yet, so they cannot split a tool call from its result.
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
-			this._resolveIdleWaitIfIdle();
+			onStarted?.();
+
+			// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
+			this._failedResponse = undefined;
+			this._recordSelection();
+		} catch (error) {
+			// Not only preparing can fail: the session file may not take an entry (a full disk).
+			this._isAgentRunActive = false;
+			try {
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+			} finally {
+				this._resolveIdleWaitIfIdle();
+			}
 			throw error;
 		}
-		// Messages held while the run was starting go before its starting messages, as they would
-		// have while idle. No run exists yet, so they cannot split a tool call from its result.
-		this._flushPendingBashMessages();
-		this._flushPendingCustomMessages();
-		onStarted?.();
-
-		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-		this._failedResponse = undefined;
-		this._recordSelection();
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
@@ -2538,21 +2689,33 @@ export class AgentSession {
 			while (!this._agentRunAbortRequested) {
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
+					await this._continueRun();
 					continue;
 				}
 				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
 				if (this._agentRunAbortRequested) break;
-				await this.agent.continue();
+				await this._continueRun();
 			}
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			// (A run that failed while it retried: its attempts do not count for the next one.)
+			this._retryAttempt = 0;
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			await this._emitAgentSettled();
+			try {
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+			} finally {
+				await this._emitAgentSettled();
+			}
 		}
+	}
+
+	private async _continueRun(): Promise<void> {
+		const retryCancelled = this._retryCancelled;
+		this._retryCancelled = false;
+		if (retryCancelled && (await this.agent.runQueuedMessages())) return;
+		await this.agent.continue();
 	}
 
 	/**
@@ -2571,15 +2734,37 @@ export class AgentSession {
 			await this._checkCompaction(lastAssistant, false);
 		}
 
-		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._currentBaseSystemPromptOptions());
-		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
-		// which updates the live loadout instead. An explicit edit wins; otherwise the live
-		// loadout is authoritative, so a setActiveTools() call is not undone here.
-		const handlerEditedTools =
-			result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
-			result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
-		if (!handlerEditedTools) result.systemPromptOptions.selectedTools = this.getActiveToolNames();
+		let base = this._currentBaseSystemPromptOptions();
+		let selectedTools = base.selectedTools;
+		const followSession = (options: NormalizedBuildSystemPromptOptions): void => {
+			// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(), which updates the
+			// live loadout instead. An explicit edit wins; otherwise the live loadout is authoritative, so a
+			// setActiveTools() call is not undone here, and the prompt that later handlers see and may extend
+			// describes the tools the request carries (#9932).
+			if (sameNames(options.selectedTools, selectedTools)) {
+				const active = this.getActiveToolNames();
+				if (!sameNames(active, selectedTools)) {
+					options.selectedTools = [...active];
+					selectedTools = active;
+				}
+			}
+			// Tools registered by the handler are not in the options the handlers were given.
+			const previous = base;
+			base = this._baseSystemPromptOptions;
+			if (base === previous) return;
+			for (const [name, snippet] of Object.entries(base.toolSnippets)) {
+				if (!Object.hasOwn(previous.toolSnippets, name) && !Object.hasOwn(options.toolSnippets, name)) {
+					options.toolSnippets[name] = snippet;
+				}
+			}
+			for (const [name, guidelines] of Object.entries(base.toolGuidelines)) {
+				if (!Object.hasOwn(previous.toolGuidelines, name) && !Object.hasOwn(options.toolGuidelines, name)) {
+					options.toolGuidelines[name] = [...guidelines];
+				}
+			}
+		};
+		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, base, followSession);
+		followSession(result.systemPromptOptions);
 
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
@@ -2661,7 +2846,7 @@ export class AgentSession {
 		try {
 			const result = await this._extensionRunner.emitBoundary(
 				{ type: "agent_before_settle", outcome: this._lastActivityOutcome },
-				(entries) => this._buildBoundaryContext(entries, "agent_before_settle"),
+				this._boundaryContextBuilder("agent_before_settle"),
 			);
 			this._commitBoundaryDrafts(result.entries);
 			this._flushPendingCustomMessages();
@@ -2737,11 +2922,30 @@ export class AgentSession {
 			throw new Error("Session has been disposed");
 		}
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
+			const abortsBefore = this._abortCount;
+			this._deferredSettledActions.push(async () => {
+				if (this._abortCount !== abortsBefore) {
+					options?.preflightResult?.("handled");
+					return;
+				}
+				try {
+					await this.prompt(text, options);
+				} catch (error) {
+					if (!options?.onDeferredError) throw error;
+					options.onDeferredError(error instanceof Error ? error : new Error(String(error)));
+				}
+			});
 			return;
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
+		const abortsBefore = this._abortCount;
+		const runsBefore = this._runCount;
+		if (options?.attachedText) {
+			text = expandPromptTemplates
+				? this._expandWithAttachedText(text, options.attachedText)
+				: options.attachedText + text;
+		}
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
 		if (expandPromptTemplates && text.startsWith("/")) {
@@ -2753,20 +2957,19 @@ export class AgentSession {
 			}
 		}
 
-		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
-			throw new Error(
-				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-			);
-		}
+		this._throwIfCompacting();
 
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154).
 		this._promptPreflightCount++;
-		const abortsBefore = this._abortCount;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
 			prepared = await this._preparePrompt(text, options);
 			if (!prepared) return;
+			if (this._isInputCancelled(abortsBefore, runsBefore)) {
+				preflightResult?.("handled");
+				return;
+			}
 			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
 			if (this.isStreaming) {
 				await this._queuePrompt(prepared.text, prepared.images, options);
@@ -2793,9 +2996,27 @@ export class AgentSession {
 			await this._queuePrompt(prepared.text, prepared.images, options);
 			return;
 		}
+		// A compaction, too, can have started while the prompt was checked.
+		this._throwIfCompacting();
 		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
 			preflightResult?.("started"),
 		);
+	}
+
+	private _throwIfCompacting(): void {
+		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+			throw new Error(
+				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+			);
+		}
+	}
+
+	/**
+	 * Whether an abort cancelled input whose handlers were still running. Input for a run that is still ending is
+	 * queued, as input that was queued before the abort stays queued; it does not go to a later run.
+	 */
+	private _isInputCancelled(abortsBefore: number, runsBefore: number): boolean {
+		return this._abortCount !== abortsBefore && (!this.isStreaming || this._runCount !== runsBefore);
 	}
 
 	/**
@@ -2878,11 +3099,7 @@ export class AgentSession {
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
 	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
-		// Parse command name and args
-		const spaceIndex = text.indexOf(" ");
-		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
-
+		const { name: commandName, args } = splitSlashCommand(text);
 		const command = this._extensionRunner.getCommand(commandName);
 		if (!command) return false;
 
@@ -2911,9 +3128,9 @@ export class AgentSession {
 	private _expandSkillCommand(text: string): string {
 		if (!text.startsWith("/skill:")) return text;
 
-		const spaceIndex = text.indexOf(" ");
-		const skillName = spaceIndex === -1 ? text.slice(7) : text.slice(7, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1).trim();
+		const { name, args: rawArgs } = splitSlashCommand(text);
+		const skillName = name.slice("skill:".length);
+		const args = rawArgs.trim();
 
 		const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === skillName);
 		if (!skill) return text; // Unknown skill, pass through
@@ -2934,6 +3151,23 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Put attached text before a prompt and expand the prompt's skill command or template. A skill's instructions stay
+	 * first, as without attachments: the attached text goes before its arguments. The name of an extension command, whose
+	 * handler takes no attachments, stays as typed.
+	 */
+	private _expandWithAttachedText(text: string, attachedText: string): string {
+		if (!text.startsWith("/")) return attachedText + text;
+		const { name, args } = splitSlashCommand(text);
+		if (this._extensionRunner.getCommand(name)) return attachedText + text;
+		if (name.startsWith("skill:")) {
+			const expanded = this._expandSkillCommand(`/${name} ${attachedText}${args}`);
+			// (Unchanged when there is no such skill.)
+			return expanded.startsWith("/") ? attachedText + text : expanded;
+		}
+		return attachedText + expandPromptTemplate(text, [...this.promptTemplates]);
+	}
+
 	private async _queueUserInput(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -2944,13 +3178,15 @@ export class AgentSession {
 			this._throwIfExtensionCommand(text);
 		}
 
+		const abortsBefore = this._abortCount;
+		const runsBefore = this._runCount;
 		const processedInput = await this._runInputHandlers(
 			text,
 			images,
 			source,
 			this.isStreaming ? behavior : undefined,
 		);
-		if (!processedInput) return "handled";
+		if (!processedInput || this._isInputCancelled(abortsBefore, runsBefore)) return "handled";
 
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		if (expandedText.startsWith("/")) expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
@@ -3000,30 +3236,31 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
+		this._steeringMessages.push({ message, text });
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.steer(message);
+		// (A listener may clear the queue: the message is in it by now.)
+		this._emitQueueUpdate();
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
+		this._followUpMessages.push({ message, text });
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.followUp(message);
+		this._emitQueueUpdate();
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -3045,8 +3282,7 @@ export class AgentSession {
 	 * Throw an error if the text is an extension command.
 	 */
 	private _throwIfExtensionCommand(text: string): void {
-		const spaceIndex = text.indexOf(" ");
-		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+		const { name: commandName } = splitSlashCommand(text);
 		const command = this._extensionRunner.getCommand(commandName);
 
 		if (command) {
@@ -3059,9 +3295,11 @@ export class AgentSession {
 	/**
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
 	 *
-	 * Handles four cases:
+	 * Handles six cases:
 	 * - Streaming: queues message, processed when loop pulls from queue
 	 * - Streaming + triggerTurn false: appended to state/session once the current turn ends
+	 * - Compacting + triggerTurn: sent when compaction or branch summarization ends; abort() and dispose() drop it
+	 * - agent_settled handlers running + triggerTurn: sent when they are done; abort() and dispose() drop it
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
@@ -3091,8 +3329,18 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 			}
 		} else if (options?.triggerTurn) {
+			// A run started now would build on the branch that compaction is replacing (earendil-works/pi#10982).
+			if (this.isCompacting) {
+				if (this._pendingAborts === 0) {
+					this._deferredCompactionActions.push(async () => await this.sendCustomMessage(message, options));
+				}
+				return;
+			}
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
+				const abortsBefore = this._abortCount;
+				this._deferredSettledActions.push(async () => {
+					if (this._abortCount === abortsBefore) await this.sendCustomMessage(message, options);
+				});
 				return;
 			}
 			await this._startRun({ messageType: "custom", message: appMessage });
@@ -3176,16 +3424,32 @@ export class AgentSession {
 	/**
 	 * Clear all queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
+	 * @param options.keepCustomMessages Leave the messages extensions queued, which are not returned, in the queue
+	 * @param options.describeImage Text for an image of a message, added below the message's text; images are dropped without it
 	 * @returns Object with steering and followUp arrays
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
+	clearQueue(options?: { keepCustomMessages?: boolean; describeImage?: (image: ImageContent) => string }): {
+		steering: string[];
+		followUp: string[];
+	} {
+		const steering = this._steeringMessages;
+		const followUp = this._followUpMessages;
 		this._steeringMessages = [];
 		this._followUpMessages = [];
-		this.agent.clearAllQueues();
+		const describeImage = options?.describeImage;
+		this.agent.clearAllQueues((message) => {
+			if (describeImage && message.role === "user" && typeof message.content !== "string") {
+				const images = message.content.filter((block): block is ImageContent => block.type === "image");
+				const isMessage = (queued: QueuedUserMessage) => queued.message === message;
+				const queued = steering.find(isMessage) ?? followUp.find(isMessage);
+				if (images.length > 0 && queued) {
+					queued.text = [queued.text, ...images.map(describeImage)].filter((part) => part).join("\n");
+				}
+			}
+			return options?.keepCustomMessages === true && message.role === "custom";
+		});
 		this._emitQueueUpdate();
-		return { steering, followUp };
+		return { steering: steering.map((queued) => queued.text), followUp: followUp.map((queued) => queued.text) };
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
@@ -3195,12 +3459,12 @@ export class AgentSession {
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages;
+		return this._steeringMessages.map((queued) => queued.text);
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages;
+		return this._followUpMessages.map((queued) => queued.text);
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -3212,15 +3476,26 @@ export class AgentSession {
 	 */
 	async abort(): Promise<void> {
 		this._abortCount++;
+		await this._stopAndWaitForIdle();
+	}
+
+	/** Abort for a compaction that takes the run's place: input still being checked is not cancelled by it. */
+	private async _stopAndWaitForIdle(): Promise<void> {
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
-		this.abortRetry();
-		this.abortCompaction();
-		this.abortBranchSummary();
-		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
-		this.agent.abort();
-		await this.waitForIdle();
+		this._deferredCompactionActions.length = 0;
+		this._pendingAborts++;
+		try {
+			this.abortRetry();
+			this.abortCompaction();
+			this.abortBranchSummary();
+			if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
+			this.agent.abort();
+			await this.waitForIdle();
+		} finally {
+			this._pendingAborts--;
+		}
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -3272,6 +3547,8 @@ export class AgentSession {
 		// Per-model thinking level overrides take priority over the global default.
 		// Model persistence does not implicitly rewrite the global thinking default.
 		this.setThinkingLevel(thinkingLevel);
+		// The branch may imply another level than the live one, which a model without it had clamped.
+		this._recordSelection();
 
 		await this._emitModelSelect(model, previousModel, "set");
 	}
@@ -3337,6 +3614,8 @@ export class AgentSession {
 		// setThinkingLevel clamps to model capabilities.
 		// Model persistence does not implicitly rewrite the global thinking default.
 		this.setThinkingLevel(thinkingLevel);
+		// The branch may imply another level than the live one, which a model without it had clamped.
+		this._recordSelection();
 
 		await this._emitModelSelect(next.model, currentModel, "cycle");
 
@@ -3365,6 +3644,8 @@ export class AgentSession {
 		// Apply thinking level for the new model.
 		// Model persistence does not implicitly rewrite the global thinking default.
 		this.setThinkingLevel(thinkingLevel);
+		// The branch may imply another level than the live one, which a model without it had clamped.
+		this._recordSelection();
 
 		await this._emitModelSelect(nextModel, currentModel, "cycle");
 
@@ -3513,7 +3794,9 @@ export class AgentSession {
 		);
 	}
 
-	private _clearManualCompactionState(): void {
+	private _clearManualCompactionState(abortController: AbortController): void {
+		// (Cleared twice: another compaction may have started after the first time.)
+		if (this._compactionAbortController !== abortController) return;
 		this._compactionAbortController = undefined;
 		this._resolveIdleWaitIfIdle();
 	}
@@ -3534,13 +3817,18 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
-		this._compactionAbortController = new AbortController();
-		this._emit({ type: "compaction_start", reason: "manual" });
+		const abortsBefore = this._abortCount;
+		// Another compaction, or a tree navigation, can have started in the meantime.
+		do await this._stopAndWaitForIdle();
+		while (this.isCompacting);
+		if (this._disposed || this._abortCount !== abortsBefore) throw new Error("Compaction cancelled");
+		const abortController = new AbortController();
+		this._compactionAbortController = abortController;
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
 		try {
+			this._emit({ type: "compaction_start", reason: "manual" });
 			const model = this.model;
 			if (!model) {
 				throw new Error(formatNoModelSelectedMessage());
@@ -3549,7 +3837,7 @@ export class AgentSession {
 			const settings = this.settingsManager.getCompactionSettings(model, this._limitsModel()?.contextWindow);
 			const pathEntries = this.sessionManager.getBranch();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, keepsLaterSystemMessages(model));
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -3569,7 +3857,7 @@ export class AgentSession {
 					customInstructions,
 					reason: "manual",
 					willRetry: false,
-					signal: this._compactionAbortController.signal,
+					signal: abortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
 				if (result?.cancel) {
@@ -3602,7 +3890,7 @@ export class AgentSession {
 					preparation,
 					model,
 					customInstructions,
-					this._compactionAbortController.signal,
+					abortController.signal,
 					"manual",
 				);
 				summary = result.summary;
@@ -3612,7 +3900,7 @@ export class AgentSession {
 				details = result.details;
 			}
 
-			if (this._compactionAbortController.signal.aborted) {
+			if (abortController.signal.aborted) {
 				throw new Error("Compaction cancelled");
 			}
 
@@ -3648,7 +3936,7 @@ export class AgentSession {
 			};
 			this._thresholdCompactionFailedFor = undefined;
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
-			this._clearManualCompactionState();
+			this._clearManualCompactionState(abortController);
 			this._emit({
 				type: "compaction_end",
 				reason: "manual",
@@ -3659,9 +3947,9 @@ export class AgentSession {
 			return compactionResult;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
+			const aborted = abortController.signal.aborted || cancelledByExtension;
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
-			this._clearManualCompactionState();
+			this._clearManualCompactionState(abortController);
 			this._emit({
 				type: "compaction_end",
 				reason: "manual",
@@ -3677,9 +3965,9 @@ export class AgentSession {
 				willRetry: false,
 				fromExtension,
 			});
-			throw error;
+			throw aborted ? new Error("Compaction cancelled") : error;
 		} finally {
-			this._clearManualCompactionState();
+			this._clearManualCompactionState(abortController);
 		}
 	}
 
@@ -3696,6 +3984,21 @@ export class AgentSession {
 	 */
 	abortBranchSummary(): void {
 		this._branchSummaryAbortController?.abort();
+	}
+
+	/**
+	 * Whether a reply is older than a compaction. Both can be of the same millisecond: a request that fails without being
+	 * sent, as the input is still too large right after the compaction. Their order in the session decides then.
+	 */
+	private _isFromBeforeCompaction(message: AssistantMessage, compaction: CompactionEntry): boolean {
+		const compactedAt = new Date(compaction.timestamp).getTime();
+		if (message.timestamp !== compactedAt) return message.timestamp < compactedAt;
+		const entryId = this._findPersistedMessageEntryId(message);
+		if (entryId === undefined) return true;
+		const branch = this.sessionManager.getBranch();
+		return (
+			branch.findIndex((entry) => entry.id === entryId) < branch.findIndex((entry) => entry.id === compaction.id)
+		);
 	}
 
 	/** Check the persisted context only for a response that could actually require overflow recovery. */
@@ -3770,7 +4073,8 @@ export class AgentSession {
 		// shouldn't trigger compaction for the new model. Under a virtual selection, the
 		// physical model that produced the message supplies the limits.
 		const messageModel = this._modelForMessage(assistantMessage);
-		const contextWindow = (messageModel ?? this._limitsModel())?.contextWindow ?? 0;
+		const limitsModel = messageModel ?? this._limitsModel();
+		const contextWindow = limitsModel?.contextWindow ?? 0;
 		const settings = this.settingsManager.getCompactionSettings(this.model, contextWindow);
 
 		// Skip compaction checks if this assistant message is older than the latest
@@ -3780,9 +4084,7 @@ export class AgentSession {
 		// A compacted projection starts with its latest checkpoint, followed by any retained entries.
 		const firstEntry = projection.entries[0]?.sourceEntry;
 		const compactionEntry = firstEntry?.type === "compaction" ? firstEntry : null;
-		const assistantIsFromBeforeCompaction =
-			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-		if (assistantIsFromBeforeCompaction) {
+		if (compactionEntry !== null && this._isFromBeforeCompaction(assistantMessage, compactionEntry)) {
 			return false;
 		}
 
@@ -3812,9 +4114,20 @@ export class AgentSession {
 				return false;
 			}
 
+			const attemptIds = this._recoveryAttemptEntryIds(assistantMessage);
+			// Without the truncated response there may be nothing to compact, and so nothing to retry with: keep the
+			// answer, for the user to read and to continue from (#12076). A cut-off tool call is of no use to either.
+			if (
+				!contextOverflow &&
+				!assistantMessage.content.some((block) => block.type === "toolCall") &&
+				!prepareCompaction(this._branchWithout(attemptIds), settings)
+			) {
+				return false;
+			}
+
 			// Persistently omit the selected final attempt before post-run recovery compaction.
 			this._overflowRecoveryAttempts++;
-			this._omitRecoveryAttempt(assistantMessage);
+			this._omitRecoveryAttempt(attemptIds);
 			const retry = await this._runAutoCompaction(
 				"overflow",
 				willRetry,
@@ -3832,10 +4145,10 @@ export class AgentSession {
 		let contextTokens: number;
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
 		if (this.sessionManager.hasProjectedContextEdits()) {
-			contextTokens = this._contextTokenEstimate().tokens;
+			contextTokens = this._contextTokenEstimate(limitsModel).tokens;
 		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
 			const messages = this.agent.state.messages;
-			const estimate = estimateContextTokens(messages);
+			const estimate = estimateContextTokens(messages, limitsModel && keepsLaterSystemMessages(limitsModel));
 			// Without provider usage, estimate.tokens is the pure message-size estimate.
 			// Only usage-backed estimates need the stale pre-compaction check.
 			if (estimate.lastUsageIndex !== null) {
@@ -3846,7 +4159,7 @@ export class AgentSession {
 				if (
 					compactionEntry &&
 					usageMsg.role === "assistant" &&
-					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+					this._isFromBeforeCompaction(usageMsg, compactionEntry)
 				) {
 					return false;
 				}
@@ -3963,7 +4276,7 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, keepsLaterSystemMessages(model));
 			if (!preparation) {
 				return recoveryStep === undefined ? false : await this._shortenForOverflowRetry(baseSettings, recoveryStep);
 			}
@@ -4052,6 +4365,8 @@ export class AgentSession {
 					reason,
 					willRetry,
 				});
+				// Auto-compaction runs between turns, so what the handlers sent can go before the next request.
+				this._flushPendingCustomMessages();
 			}
 
 			const result: CompactionResult = {
@@ -4152,10 +4467,10 @@ export class AgentSession {
 			return;
 		}
 
-		const { skillPaths, promptPaths, themePaths } = await this._extensionRunner.emitResourcesDiscover(
-			this._cwd,
-			reason,
-		);
+		const runner = this._extensionRunner;
+		const { skillPaths, promptPaths, themePaths } = await runner.emitResourcesDiscover(this._cwd, reason);
+		// The extensions were reloaded meanwhile: the new ones are asked for their own resources.
+		if (this._isReloading || this._extensionRunner !== runner) return;
 
 		if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {
 			return;
@@ -4223,6 +4538,40 @@ export class AgentSession {
 		this.agent.state.model = refreshedModel;
 	}
 
+	/**
+	 * To be called before the model catalogs are refreshed, and what it returns afterwards: the selected model then has
+	 * the limits and prices the refresh found, such as the context size a llama.cpp server runs with (#10082). A model
+	 * that differs from the catalog's to begin with, such as an embedder's own, stays as it is.
+	 */
+	followModelRefresh(): () => void {
+		const selected = this.model;
+		if (!selected) return () => {};
+		const listed = this._modelRuntime.getModel(selected.provider, selected.id);
+		if (!isDeepStrictEqual(listed, selected)) return () => {};
+		return () => {
+			if (this.model === selected) this._refreshCurrentModelFromRegistry();
+		};
+	}
+
+	/** Report a failed `pi.sendMessage()` or `pi.sendUserMessage()`, which return before the message is handled. */
+	private _trackExtensionSend(runner: ExtensionRunner, event: string, send: Promise<void>): void {
+		const tracked = send
+			.catch((err) => {
+				runner.emitError({
+					extensionPath: "<runtime>",
+					event,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			})
+			.finally(() => this._extensionSends.delete(tracked));
+		this._extensionSends.add(tracked);
+	}
+
+	/** Wait for the messages extensions have sent, such as a command's prompt, and the runs they started. */
+	async waitForExtensionMessages(): Promise<void> {
+		while (this._extensionSends.size > 0) await Promise.all(this._extensionSends);
+	}
+
 	private _bindExtensionCore(runner: ExtensionRunner): void {
 		const getCommands = (): SlashCommandInfo[] => {
 			const extensionCommands: SlashCommandInfo[] = runner.getRegisteredCommands().map((command) => ({
@@ -4252,22 +4601,10 @@ export class AgentSession {
 		runner.bindCore(
 			{
 				sendMessage: (message, options) => {
-					this.sendCustomMessage(message, options).catch((err) => {
-						runner.emitError({
-							extensionPath: "<runtime>",
-							event: "send_message",
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					this._trackExtensionSend(runner, "send_message", this.sendCustomMessage(message, options));
 				},
 				sendUserMessage: (content, options) => {
-					this.sendUserMessage(content, options).catch((err) => {
-						runner.emitError({
-							extensionPath: "<runtime>",
-							event: "send_user_message",
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					this._trackExtensionSend(runner, "send_user_message", this.sendUserMessage(content, options));
 				},
 				appendEntry: (customType, data) => {
 					const entryId = this.sessionManager.appendCustomEntry(customType, data);
@@ -4338,24 +4675,24 @@ export class AgentSession {
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{
-				registerProvider: (name, config) => {
-					this._modelRuntime.registerProvider(name, config);
+				registerProvider: (name, config, extensionPath) => {
+					this._modelRuntime.registerProvider(name, config, extensionPath);
 					this._refreshCurrentModelFromRegistry();
 				},
-				registerNativeProvider: (provider) => {
-					this._modelRuntime.registerNativeProvider(provider);
+				registerNativeProvider: (provider, extensionPath) => {
+					this._modelRuntime.registerNativeProvider(provider, extensionPath);
 					this._refreshCurrentModelFromRegistry();
 				},
 				unregisterProvider: (name) => {
 					this._modelRuntime.unregisterProvider(name);
 					this._refreshCurrentModelFromRegistry();
 				},
-				registerVirtualModel: (definition) => {
-					this._modelRuntime.registerVirtualModel(definition);
+				registerVirtualModel: (definition, extensionPath) => {
+					this._modelRuntime.registerVirtualModel(definition, runner, extensionPath);
 					this._refreshCurrentModelFromRegistry();
 				},
 				unregisterVirtualModel: (provider, id) => {
-					this._modelRuntime.unregisterVirtualModel(provider, id);
+					this._modelRuntime.unregisterVirtualModel(provider, id, runner);
 					this._refreshCurrentModelFromRegistry();
 				},
 			},
@@ -4395,7 +4732,7 @@ export class AgentSession {
 		const allowedBuiltIns: Array<{ definition: ToolDefinition; sourceInfo: SourceInfo }> = [];
 		for (const [name, definition] of this._baseToolDefinitions) {
 			if (!this._isAllowedTool(name)) continue;
-			const sourceInfo = getBuiltinToolSourceInfo(name);
+			const sourceInfo = { ...getBuiltinToolSourceInfo(name) };
 			definitionRegistry.set(name, { definition, sourceInfo });
 			allowedBuiltIns.push({ definition, sourceInfo });
 		}
@@ -4504,6 +4841,17 @@ export class AgentSession {
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		const read = this._baseToolsOverride ? undefined : this._baseToolDefinitions.get("read");
+		if (read) {
+			// The setting of an image is the one at the time it is read, not when the session was made.
+			const cwd = this._cwd;
+			const execute: ToolDefinition["execute"] = (...args) => {
+				const current = this.settingsManager.getImageAutoResize();
+				if (current === autoResizeImages) return read.execute(...args);
+				return getCachedBuiltinToolDefinitions(cwd, current, shellCommandPrefix, shellPath).read.execute(...args);
+			};
+			this._baseToolDefinitions.set("read", { ...read, execute });
+		}
 
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {
@@ -4542,11 +4890,33 @@ export class AgentSession {
 		if (this.isCompacting) {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
+		if (this._isReloading) {
+			throw new Error("Wait for the current reload to finish before reloading.");
+		}
+		this._isReloading = true;
+		try {
+			if (!(await this._reloadExtensions())) return;
+		} finally {
+			this._isReloading = false;
+		}
 
+		if (this._extensionsBound) {
+			await options?.beforeSessionStart?.();
+			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
+			this._extensionRunner.reportUnhandledMcpServers();
+			await this.extendResourcesFromExtensions("reload");
+		}
+	}
+
+	/** The part of reload() that replaces the extensions. False when the session was closed while they were loaded. */
+	private async _reloadExtensions(): Promise<boolean> {
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
+		const previousFlags = oldRunner.getFlags();
+		const previousExplicitFlags = this._resourceLoader.getExtensions().runtime.explicitFlags;
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
 		oldRunner.invalidate();
+		this._modelRuntime.releaseVirtualModels(oldRunner);
 		const getDefaultTools = () => {
 			if (!this._usesDefaultTools) return [];
 			const builtIn = defaultToolNamesFor(
@@ -4561,25 +4931,46 @@ export class AgentSession {
 		await this.settingsManager.reload();
 		this.syncQueueModesFromSettings();
 		resetApiProviders();
+		const removed = new Set(this._resourceLoader.getExtensions().extensions.map((extension) => extension.path));
 		await this._resourceLoader.reload();
+		if (this._disposed) {
+			// Closed in the meantime: nothing uses the new extensions, nor ends them.
+			this._resourceLoader.getExtensions().runtime.invalidate();
+			return false;
+		}
 		// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
 		// during the session stay disabled unless the setting newly adds them.
 		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
 		// Tools the new extensions register later, such as MCP tools, are pending until then.
 		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
 		this._restoredToolNames = new Set(this.getActiveToolNames());
+		const { extensions, errors, runtime } = this._resourceLoader.getExtensions();
+		// The values set for flags are kept, but not the defaults of the extensions as they were, nor a value of another type
+		// than the flag has now.
+		const flagTypes = new Map(
+			extensions.flatMap((extension) => [...extension.flags.values()].map((flag) => [flag.name, flag.type])),
+		);
+		for (const [name, value] of previousFlagValues) {
+			const explicit = previousExplicitFlags?.has(name) === true;
+			const type = flagTypes.get(name);
+			if (
+				(!explicit && value === previousFlags.get(name)?.default) ||
+				(type !== undefined && type !== typeof value)
+			) {
+				previousFlagValues.delete(name);
+			} else if (explicit) {
+				runtime.explicitFlags?.add(name);
+			}
+		}
 		this._buildRuntime({
 			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
-
-		if (this._extensionsBound) {
-			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
-			this._extensionRunner.reportUnhandledMcpServers();
-			await this.extendResourcesFromExtensions("reload");
-		}
+		// (One that only failed to load keeps its providers: the session may be using one while it is edited.)
+		for (const { path } of [...extensions, ...errors]) removed.delete(path);
+		if (this._modelRuntime.releaseProviders(removed)) this._refreshCurrentModelFromRegistry();
+		return true;
 	}
 
 	// =========================================================================
@@ -4660,25 +5051,30 @@ export class AgentSession {
 
 		const delayMs = retryDelayMs(settings, this._retryAttempt, message.retryAfterMs);
 
-		this._emit({
-			type: "auto_retry_start",
-			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
-			delayMs,
-			errorMessage: message.errorMessage || "Unknown error",
-		});
-
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		this._omitRecoveryAttempt(message);
-
-		// Wait with exponential backoff (abortable)
-		this._retryAbortController = new AbortController();
+		// A listener of the event may cancel the retry already.
+		const abortController = new AbortController();
+		this._retryAbortController = abortController;
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
-		} catch {
-			// Aborted during sleep - emit end event so UI can clean up
-			this._finishCancelledRetry();
-			return false;
+			this._emit({
+				type: "auto_retry_start",
+				attempt: this._retryAttempt,
+				maxAttempts: settings.maxRetries,
+				delayMs,
+				errorMessage: message.errorMessage || "Unknown error",
+			});
+
+			// Keep the failed attempt in raw history while durably omitting it from model projection.
+			this._omitRecoveryAttempt(this._recoveryAttemptEntryIds(message));
+
+			// Wait with exponential backoff (abortable)
+			try {
+				await sleep(delayMs, abortController.signal);
+			} catch {
+				// Aborted during sleep - emit end event so UI can clean up
+				this._retryCancelled = true;
+				this._finishCancelledRetry();
+				return false;
+			}
 		} finally {
 			this._retryAbortController = undefined;
 		}
@@ -4974,35 +5370,45 @@ export class AgentSession {
 				summaryUsage = extensionSummary.usage;
 			}
 
+			// (An extension's session_before_tree handler can return its result after the navigation was cancelled.)
+			if (abortController.signal.aborted) return { cancelled: true, aborted: true };
+
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
-			if (summaryText) {
-				// Create summary at target position (can be null for root)
-				const summaryId = this.sessionManager.branchWithSummary(
-					newLeafId,
-					summaryText,
-					summaryDetails,
-					fromExtension,
-					summaryUsage,
-				);
-				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
+			try {
+				if (summaryText) {
+					// Create summary at target position (can be null for root)
+					const summaryId = this.sessionManager.branchWithSummary(
+						newLeafId,
+						summaryText,
+						summaryDetails,
+						fromExtension,
+						summaryUsage,
+					);
+					summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 
-				// Attach label to the summary entry
-				if (label) {
-					this.sessionManager.appendLabelChange(summaryId, label);
+					// Attach label to the summary entry
+					if (label) {
+						this.sessionManager.appendLabelChange(summaryId, label);
+					}
+				} else if (newLeafId === null) {
+					// No summary, navigating to root - reset leaf
+					this.sessionManager.resetLeaf();
+				} else {
+					// No summary, navigating to non-root
+					this.sessionManager.branch(newLeafId);
 				}
-			} else if (newLeafId === null) {
-				// No summary, navigating to root - reset leaf
-				this.sessionManager.resetLeaf();
-			} else {
-				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
-			}
 
-			// Attach label to target entry when not summarizing (no summary entry to label)
-			if (label && !summaryText) {
-				this.sessionManager.appendLabelChange(targetId, label);
+				// Attach label to target entry when not summarizing (no summary entry to label)
+				if (label && !summaryText) {
+					this.sessionManager.appendLabelChange(targetId, label);
+				}
+			} catch (error) {
+				// (The file did not take the summary or the label: the session stays on the branch it shows.)
+				if (oldLeafId === null) this.sessionManager.resetLeaf();
+				else this.sessionManager.branch(oldLeafId);
+				throw error;
 			}
 
 			// Update finalized context from the canonical session projection.
@@ -5089,7 +5495,7 @@ export class AgentSession {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const estimate = this._contextTokenEstimate();
+		const estimate = this._contextTokenEstimate(model);
 		if (!estimate.knownAfterCompaction) return { tokens: null, contextWindow, percent: null };
 
 		const percent = (estimate.tokens / contextWindow) * 100;

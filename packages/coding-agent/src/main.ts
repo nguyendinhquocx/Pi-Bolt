@@ -5,15 +5,24 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import { rmSync } from "node:fs";
+import { modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken, ttiTrace } from "@earendil-works/pi-tui";
 import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
-import { type Args, type Mode, missingExtensionPaths, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
+import {
+	type Args,
+	type Mode,
+	missingExtensionPaths,
+	normalizeSessionName,
+	parseArgs,
+	printHelp,
+	returnFlagWords,
+} from "./cli/args.ts";
 import { loadAuthCommand, loadRpcMode, loadSessionPicker, loadStartupUi } from "./cli/command-modes.lazy.ts";
 import { loadDoctor } from "./cli/doctor.lazy.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { shouldRunFirstTimeSetup } from "./cli/first-time-setup.ts";
-import { buildInitialMessage } from "./cli/initial-message.ts";
+import { buildInitialMessage, type InitialMessageResult } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { loadMobileUiCommand } from "./cli/mobile-ui.lazy.ts";
 import { getPiBoltPackageFlagError, isPackageManagementCommand, loadPackageCommands } from "./cli/package-commands.ts";
@@ -31,7 +40,12 @@ import { exportFromFile } from "./core/export-html/index.ts";
 import { type CompiledExtension, setCompiledExtensions } from "./core/extensions/compiled.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher, setStreamDeliveryInterval } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
+import {
+	resolveCliModel,
+	resolveModelScopeFromModels,
+	resolveModelScopeWithDiagnostics,
+	type ScopedModel,
+} from "./core/model-resolver.ts";
 import type { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import type { ProgressEvent } from "./core/package-manager.ts";
@@ -103,13 +117,7 @@ function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
 	return !parsed.print && parsed.mode === undefined && (parsed.help === true || parsed.listModels !== undefined);
 }
 
-async function prepareInitialMessage(
-	parsed: Args,
-	stdinContent?: string,
-): Promise<{
-	initialMessage?: string;
-	initialImages?: ImageContent[];
-}> {
+async function prepareInitialMessage(parsed: Args, stdinContent?: string): Promise<InitialMessageResult> {
 	if (parsed.fileArgs.length === 0) {
 		return buildInitialMessage({ parsed, stdinContent });
 	}
@@ -237,9 +245,14 @@ function openSessionOrExit(path: string, sessionDir?: string): SessionManager {
 	}
 }
 
+/** The file of a fork made at startup. main() removes it when the run does not start. */
+let startupForkFile: string | undefined;
+
 function forkSessionOrExit(sourcePath: string, cwd: string, sessionDir?: string, sessionId?: string): SessionManager {
 	try {
-		return SessionManager.forkFrom(sourcePath, cwd, sessionDir, { id: sessionId });
+		const fork = SessionManager.forkFrom(sourcePath, cwd, sessionDir, { id: sessionId });
+		startupForkFile = fork.getSessionFile();
+		return fork;
 	} catch (error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
@@ -483,10 +496,15 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	setThemeJsonValidator(validateThemeJson);
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 	if (options?.compiledExtensions) setCompiledExtensions(options.compiledExtensions);
-	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
+	// (Parsed only when the word is there: it can also be a message after `--` or another option's value.)
+	const offlineMode =
+		(args.includes("--offline") && parseArgs(args).offline === true) || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
 		process.env.PI_SKIP_VERSION_CHECK = "1";
+	} else if (["", "0", "false", "no"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "unset")) {
+		// Some of what reads it takes any value as on.
+		delete process.env.PI_OFFLINE;
 	}
 
 	if (args[0] === "auth") {
@@ -908,12 +926,23 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-		const { scopedModels, diagnostics: modelScopeDiagnostics } =
+		const resolveScope = async () =>
 			modelPatterns && modelPatterns.length > 0
 				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
 						signal: AbortSignal.timeout(15_000),
 					})
 				: { scopedModels: [], diagnostics: [] };
+		let scope = await resolveScope();
+		// Before a provider is configured, --api-key is for the one whose models --models names, as with --model.
+		if (parsed.apiKey && parsed.models && !parsed.model && scope.scopedModels.length === 0) {
+			const named = resolveModelScopeFromModels(parsed.models, modelRuntime.getModelChoices().models).scopedModels;
+			const provider = named[0]?.model.provider;
+			if (provider !== undefined && named.every(({ model }) => model.provider === provider)) {
+				await modelRuntime.setRuntimeApiKey(provider, parsed.apiKey);
+				scope = await resolveScope();
+			}
+		}
+		const { scopedModels, diagnostics: modelScopeDiagnostics } = scope;
 		// Returned as diagnostics instead of printed: this factory runs again on /new, /resume and /fork,
 		// while the interactive TUI draws on the terminal (#11264).
 		diagnostics.push(...modelScopeDiagnostics);
@@ -1024,6 +1053,11 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		await service.runServiceHost({ createRuntime, agentDir, sessionDir: explicitSessionDir, offline: offlineMode });
 		return;
 	}
+	// A start that fails, such as on a model that does not exist, leaves no fork behind: its ID can be used again.
+	const discardFork = () => {
+		if (startupForkFile) rmSync(startupForkFile, { force: true });
+	};
+	if (startupForkFile) process.once("exit", discardFork);
 	const runtime = await createAgentSessionRuntime(createRuntime, {
 		cwd: sessionManager.getCwd(),
 		agentDir,
@@ -1032,6 +1066,13 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	time("createAgentSessionRuntime");
 	const { services, session, modelFallbackMessage } = runtime;
 	const { settingsManager, modelRuntime } = services;
+	if (parsed.flagWords) {
+		const { extensions } = services.resourceLoader.getExtensions();
+		returnFlagWords(
+			parsed,
+			(name) => extensions.findLast((ext) => ext.flags.has(name))?.flags.get(name)?.type === "boolean",
+		);
+	}
 
 	// Taking them marks them reported, so the modes do not report them again after a session replacement.
 	const startupDiagnostics = deduplicateDiagnostics([
@@ -1056,7 +1097,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 	time("readPipedStdin");
 
-	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
+	const { initialMessage, initialAttachedText, initialImages } = await prepareInitialMessage(parsed, stdinContent);
 	time("prepareInitialMessage");
 	// InteractiveMode constructs InteractiveThemeController which initializes the theme and watcher once;
 	// other modes resolve the theme only on first use.
@@ -1085,6 +1126,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		console.error(chalk.red(modelFallbackMessage ?? formatNoModelsAvailableMessage()));
 		process.exit(1);
 	}
+	process.off("exit", discardFork);
 
 	const startupBenchmark = isTruthyEnvFlag(process.env.PI_STARTUP_BENCHMARK);
 	if (startupBenchmark && appMode !== "interactive") {
@@ -1096,8 +1138,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (!offlineMode && appMode === "rpc") {
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), 15_000);
+		const refreshed = session.followModelRefresh();
 		void modelRuntime
 			.refresh({ signal: controller.signal })
+			.then(refreshed)
 			.catch(() => {})
 			.finally(() => clearTimeout(timeout));
 	}
@@ -1120,6 +1164,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
 			autoTrustOnReloadCwd,
 			initialMessage,
+			initialAttachedText,
 			initialImages,
 			initialMessages: parsed.messages,
 			verbose: parsed.verbose,
@@ -1156,6 +1201,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			mode: toPrintOutputMode(appMode),
 			messages: parsed.messages,
 			initialMessage,
+			initialAttachedText,
 			initialImages,
 		});
 		stopThemeWatcher();

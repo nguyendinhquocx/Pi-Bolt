@@ -31,6 +31,8 @@ import { getSystemMessageText } from "../utils/text.ts";
 import { collapseSystemMessages, getCurrentTools, getInitialSystemMessage } from "../utils/transcript.ts";
 import type { GoogleApiThinkingLevel } from "./google-shared.ts";
 import {
+	assertWholeFunctionCall,
+	continuesTextBlock,
 	convertMessages,
 	convertTools,
 	formatGooglePromptBlockError,
@@ -47,6 +49,7 @@ import {
 	toGoogleSdkThinkingLevel,
 	toGoogleThinkingLevel,
 	usesGoogleThinkingLevel,
+	withAbortSignal,
 } from "./google-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
@@ -110,7 +113,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 				params = nextParams as GenerateContentParameters;
 			}
 			const googleStream = await retryGoogleRequest(
-				() => client.models.generateContentStream(params),
+				(headerTimeout) => client.models.generateContentStream(withAbortSignal(params, headerTimeout)),
 				model,
 				options,
 			);
@@ -139,12 +142,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 				if (candidate?.content?.parts) {
 					for (const part of candidate.content.parts) {
 						if (part.text !== undefined) {
-							const isThinking = isThinkingPart(part);
-							if (
-								!currentBlock ||
-								(isThinking && currentBlock.type !== "thinking") ||
-								(!isThinking && currentBlock.type !== "text")
-							) {
+							if (!currentBlock || !continuesTextBlock(currentBlock, part)) {
 								if (currentBlock) {
 									if (currentBlock.type === "text") {
 										stream.push({
@@ -162,7 +160,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 										});
 									}
 								}
-								if (isThinking) {
+								if (isThinkingPart(part)) {
 									currentBlock = { type: "thinking", thinking: "", thinkingSignature: undefined };
 									output.content.push(currentBlock);
 									stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
@@ -200,6 +198,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 						}
 
 						if (part.functionCall) {
+							assertWholeFunctionCall(part.functionCall);
 							if (currentBlock) {
 								if (currentBlock.type === "text") {
 									stream.push({

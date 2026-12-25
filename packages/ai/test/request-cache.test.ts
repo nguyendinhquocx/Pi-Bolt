@@ -1238,7 +1238,12 @@ describe("request cache: what a checkpoint depends on besides its messages", () 
 	async function check(
 		adapter: Adapter,
 		m: Model<Api>,
-		steps: { messages: Message[]; head: Message; cacheRetention?: SendOptions["cacheRetention"] }[],
+		steps: {
+			messages: Message[];
+			head: Message;
+			cacheRetention?: SendOptions["cacheRetention"];
+			model?: Model<Api>;
+		}[],
 	): Promise<void> {
 		const before = requestCacheStats().resumed;
 		const sessionId = `depends-${n++}`;
@@ -1250,7 +1255,7 @@ describe("request cache: what a checkpoint depends on besides its messages", () 
 				cacheRetention: step.cacheRetention ?? "short",
 				reasoning: undefined,
 			};
-			const { expected, actual } = await sendBoth(adapter, m, context, options, undefined);
+			const { expected, actual } = await sendBoth(adapter, step.model ?? m, context, options, undefined);
 			expect(expected.length, `request ${request}`).toBe(1);
 			expect(actual, `request ${request}`).toEqual(expected);
 		}
@@ -1314,6 +1319,42 @@ describe("request cache: what a checkpoint depends on besides its messages", () 
 				[system({ toolsRemoved: [{ name: "read" }] }), system({ toolsAdded: [tool("added_tool")] })],
 			),
 		);
+	});
+
+	it("how the endpoint takes tool definitions changes the tools added before the boundary (anthropic-messages)", async () => {
+		const adapter = ADAPTERS[1];
+		const compat = {
+			supportsMidConvoSystemMessages: true,
+			supportsMidConvoToolChanges: true,
+			supportsStrictTools: true,
+		};
+		const m = model("anthropic-messages", "claude-a", "anthropic", { compat }) as Model<Api>;
+		const changed = (flags: Record<string, boolean>): Model<Api> =>
+			model("anthropic-messages", "claude-a", "anthropic", { compat: { ...compat, ...flags } }) as Model<Api>;
+		const strictTool: Tool = {
+			...tool("strict_tool"),
+			constrainedSampling: { type: "json_schema", strict: "require" },
+		};
+		const head = system({ content: "You are a test.", toolsAdded: TOOLS });
+		const steps = grow(m, head, (messages) => ({ messages, head }), [
+			system({ toolsAdded: [tool("added_tool"), strictTool] }),
+		]);
+		await check(adapter, m, [
+			...steps,
+			{ ...steps[4], model: changed({ supportsEagerToolInputStreaming: false }) },
+			steps[4],
+		]);
+		// Without strict tools a tool that needs them cannot be sent.
+		const context = { messages: [steps[4].head, ...steps[4].messages] } as TranscriptContext;
+		const options = {
+			sessionId: `strict-${n++}`,
+			onPayload: undefined,
+			cacheRetention: "short" as const,
+			reasoning: undefined,
+		};
+		expect((await sendBoth(adapter, m, context, options, undefined)).actual).toHaveLength(1);
+		const refused = await sendBoth(adapter, changed({ supportsStrictTools: false }), context, options, undefined);
+		expect(refused).toEqual({ expected: [], actual: [] });
 	});
 
 	it("a leading system message without tools changes how tool changes before the boundary convert (anthropic-messages)", async () => {
@@ -1380,6 +1421,47 @@ describe("request cache: what a checkpoint depends on besides its messages", () 
 		steps[3].cacheRetention = "long";
 		steps[4].cacheRetention = "none";
 		await check(adapter, m, steps);
+	});
+
+	it("a call after the boundary keeps an id that an earlier call was renamed from (openai-completions)", async () => {
+		const adapter = ADAPTERS[0];
+		const m = adapter.models[0];
+		const id = "call_0|fc_0";
+		const turn = (from: Model<Api>, text: string): Message[] => [
+			{
+				...(reply(from) as AssistantMessage),
+				content: [{ type: "toolCall", id, name: "read", arguments: { path: "a" } }],
+				stopReason: "toolUse",
+			},
+			{
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: n++,
+			},
+		];
+		const other = model("openai-responses", "other", "p2");
+		const steps = grow(
+			m,
+			system({ toolsAdded: [tool("read")] }),
+			(messages, head) => ({ messages: [...messages, user(), ...turn(m, "own result")], head }),
+			[user(), ...turn(other, "other result")],
+		);
+		await check(adapter, m, steps);
+
+		const bodies: string[] = [];
+		await streamCompletions(
+			m as Model<"openai-completions">,
+			{ messages: [steps.at(-1)!.head, ...steps.at(-1)!.messages] } as TranscriptContext,
+			{ apiKey: "k", maxRetries: 0, fetch: recordingFetch(bodies) },
+		).result();
+		const sent = (JSON.parse(bodies[0]) as { messages: { role: string; content: string }[] }).messages;
+		expect(sent.filter(({ role }) => role === "tool").map(({ content }) => content)).toEqual([
+			"other result",
+			"own result",
+		]);
 	});
 
 	it("does not continue when the first message is another message that is not a system message", () => {
@@ -1562,5 +1644,68 @@ describe("request cache: off unless the caller says its messages are never chang
 			expect(bodies[0]).toContain('"content":"kept"');
 		}
 		expect(requestCacheStats().units).toBeGreaterThan(before);
+	});
+
+	const nativeToolChanges = { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true };
+
+	it("sends the tools of the request when the caller's array holds others (anthropic-messages)", async () => {
+		const m = model("anthropic-messages", "claude", "p1", { compat: nativeToolChanges });
+		const tool = (name: string): Tool => ({
+			name,
+			description: name,
+			parameters: { type: "object", properties: {} },
+		});
+		const tools = [tool("list_files")];
+		const send = async () => {
+			const bodies: string[] = [];
+			await streamAnthropic(
+				m,
+				normalizeContext({ tools, messages: [{ role: "user", content: "hi", timestamp: 0 }] }),
+				{
+					apiKey: "k",
+					maxRetries: 0,
+					sessionId: "tools-array",
+					immutableMessages: true,
+					fetch: recordingFetch(bodies),
+				},
+			).result();
+			return (JSON.parse(bodies[0]) as { tools: { name: string }[] }).tools.map(({ name }) => name);
+		};
+
+		expect((await send())[0]).toBe("list_files");
+		tools[0] = tool("inspect_files");
+		expect((await send())[0]).toBe("inspect_files");
+	});
+
+	it("converts the tools of an unchanged array once (anthropic-messages)", async () => {
+		const m = model("anthropic-messages", "claude", "p1", { compat: nativeToolChanges });
+		let reads = 0;
+		const tools: Tool[] = [
+			{
+				name: "read",
+				get description() {
+					reads++;
+					return "Read a file";
+				},
+				parameters: { type: "object", properties: {} },
+			},
+		];
+		const send = async (messages: Message[]) => {
+			const bodies: string[] = [];
+			await streamAnthropic(m, normalizeContext({ tools, messages }), {
+				apiKey: "k",
+				maxRetries: 0,
+				sessionId: "tools-once",
+				immutableMessages: true,
+				fetch: recordingFetch(bodies),
+			}).result();
+		};
+
+		const question: Message = { role: "user", content: "hi", timestamp: 0 };
+		await send([question]);
+		const first = reads;
+		expect(first).toBeGreaterThan(0);
+		await send([question, { role: "user", content: "again", timestamp: 1 }]);
+		expect(reads).toBe(first);
 	});
 });

@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve, sep } from "path";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
-import { resolvePath } from "../utils/paths.ts";
+import { readDirentsByName, resolvePath } from "../utils/paths.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 
@@ -286,7 +286,7 @@ function listTemplatesInDir(dir: string, getSourceInfo: (filePath: string) => So
 	}
 
 	try {
-		const entries = readdirSync(dir, { withFileTypes: true });
+		const entries = readDirentsByName(dir);
 
 		for (const entry of entries) {
 			const fullPath = join(dir, entry.name);
@@ -431,23 +431,24 @@ export function listPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 }
 
 /**
+ * Split `/name arguments`: the name ends at the first space, tab or line break, for extension commands, skills and
+ * templates alike. `args` is the text after that character.
+ */
+export function splitSlashCommand(text: string): { name: string; args: string } {
+	const end = text.search(/\s/);
+	return end === -1 ? { name: text.slice(1), args: "" } : { name: text.slice(1, end), args: text.slice(end + 1) };
+}
+
+/**
  * Expand a prompt template if it matches a template name.
  * Returns the expanded content or the original text if not a template.
  */
 export function expandPromptTemplate(text: string, templates: PromptTemplate[]): string {
 	if (!text.startsWith("/")) return text;
 
-	const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
-	if (!match) return text;
-
-	const templateName = match[1];
-	const argsString = match[2] ?? "";
-
-	const template = templates.find((t) => t.name === templateName);
-	if (template) {
-		const args = parseCommandArgs(argsString);
-		return substituteArgs(template.content, args);
-	}
+	const { name, args } = splitSlashCommand(text);
+	const template = templates.find((t) => t.name === name);
+	if (template) return substituteArgs(template.content, parseCommandArgs(args));
 
 	return text;
 }

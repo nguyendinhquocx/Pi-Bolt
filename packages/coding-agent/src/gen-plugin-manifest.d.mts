@@ -25,9 +25,13 @@ export interface ExcludedPlugin {
 export interface PluginPlan {
 	plugins: PlannedPlugin[];
 	roots: Array<{ stageDir: string; root: string; origin: string; files?: string[] }>;
-	/** The packages copied into the node_modules beside the manifest, and the folder each was copied from. */
-	dependencies: Array<{ name: string; from: string }>;
-	skipped: Array<{ path: string; reason: string }>;
+	/**
+	 * The packages copied into the node_modules beside the manifest, and the folder each was copied from, with the link it was
+	 * found by, if there is one.
+	 */
+	dependencies: Array<{ name: string; from: string; via?: string }>;
+	/** What was passed over, and why; `plugin`: an extension copyDependenciesFound took out of `plugins`. */
+	skipped: Array<{ path: string; reason: string; plugin?: Pick<PlannedPlugin, "name" | "origin"> }>;
 	excluded: ExcludedPlugin[];
 	/** Every extension found, compiled in or not, with the other names --only and --exclude take for it. */
 	found: Array<Pick<PlannedPlugin, "name" | "aliases">>;
@@ -54,7 +58,11 @@ export function collectAutoExtensionEntries(dir: string): string[];
 export function ignoreRulesOf(dir: string): (name: string, folder: boolean) => boolean;
 export function expandPackageEntry(entry: string): string[];
 export function planPlugins(options: PlanOptions): PluginPlan;
-export function namesPlugin(value: string, plugin: Pick<PlannedPlugin, "name" | "aliases">): boolean;
+export function namesPlugin(
+	value: string,
+	plugin: Pick<PlannedPlugin, "name" | "aliases">,
+	found?: ReadonlyArray<Pick<PlannedPlugin, "name">>,
+): boolean;
 export function selectionProblem(plan: PluginPlan, agentDir: string): string | undefined;
 export function rewriteCopy(source: string, file: string): string;
 export function renderManifest(plan: Pick<PluginPlan, "plugins" | "roots">): string;
@@ -62,5 +70,6 @@ export function writePluginFolder(plan: PluginPlan, out: string): string;
 export function copyDependenciesFound(plan: PluginPlan, out: string): Promise<Array<{ name: string; from: string }>>;
 export function withoutBunCondition(value: unknown): unknown;
 export function forBuildWithoutJit(dir: string): void;
+export function isJitOnlyStandIn(file: string): boolean;
 export function defaultAgentDir(env?: Record<string, string | undefined>): string;
 export function main(argv: string[]): Promise<void>;

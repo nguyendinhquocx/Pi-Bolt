@@ -132,6 +132,18 @@ describe("buildSystemPrompt", () => {
 			expect(prompt).toContain(expected);
 		});
 
+		// #460: FFF's tools take the place of grep and find, so the shell is not offered for searching beside them.
+		test.each(["bash", "powershell"])("does not offer %s for searching when FFF's tools are active", (shell) => {
+			const prompt = buildSystemPrompt({
+				selectedTools: ["read", shell, "edit", "write", "ffgrep", "fffind"],
+				contextFiles: [],
+				skills: [],
+				cwd: process.cwd(),
+			});
+
+			expect(prompt).not.toContain("for file operations");
+		});
+
 		test("instructs models to resolve pi docs and examples under absolute base paths", () => {
 			const prompt = buildSystemPrompt({
 				contextFiles: [],
@@ -187,6 +199,21 @@ describe("buildSystemPrompt", () => {
 			});
 
 			expect(prompt).toContain("- Use dynamic_tool for project summaries.");
+		});
+
+		test("reads only the tools' own guidelines and snippets", () => {
+			const names = ["read", "toString", "constructor", "hasOwnProperty"];
+			const options = { selectedTools: names, contextFiles: [], skills: [], cwd: process.cwd() };
+			const prompt = buildSystemPrompt(options);
+			for (const name of names) expect(prompt).not.toContain(`- ${name}:`);
+
+			const own = buildSystemPrompt({
+				...options,
+				toolSnippets: { toString: "Format text" },
+				toolGuidelines: { toString: ["Use toString for text."] },
+			});
+			expect(own).toContain("- toString: Format text");
+			expect(own).toContain("- Use toString for text.");
 		});
 
 		test("deduplicates and trims promptGuidelines", () => {

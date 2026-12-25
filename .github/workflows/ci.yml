@@ -86,6 +86,15 @@ jobs:
       - name: Coding agent
         working-directory: packages/coding-agent
         run: npx vitest run --retry 2
+      - name: Coding agent, the files that run on their own
+        working-directory: packages/coding-agent
+        run: npx vitest run --retry 2 --config vitest.isolated.config.ts
+      - name: Code mode
+        working-directory: packages/codemode
+        run: npx vitest run --retry 2
+      - name: MCP
+        working-directory: packages/mcp
+        run: npx vitest run --retry 2
 
   pi-bolt:
     name: Pi-Bolt on ${{ matrix.name }}
@@ -107,7 +116,7 @@ jobs:
           cache: npm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.2"
+          bun-version: "1.5.0"
       - name: Tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -143,6 +152,16 @@ jobs:
           python3 bench/e2e_tools.py --reference bun=out/pi-stable/pi --build pi-bolt=out/pi-bolt/pi --build jit=out/pi-bolt-jit/pi
           python3 bench/e2e_screen.py --reference bun=out/pi-stable/pi --build pi-bolt=out/pi-bolt/pi
           python3 bench/e2e_fullscreen.py --build pi-bolt=out/pi-bolt/pi
+      - name: All of them passed
+        id: passed
+        if: steps.runtime.outputs.available == 'true'
+        run: echo "pi_bolt=success" >>"$GITHUB_OUTPUT"
+      - name: Installer (macOS)
+        id: installer
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: tests/installer/run.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   installer:
     name: Installer on ${{ matrix.name }}

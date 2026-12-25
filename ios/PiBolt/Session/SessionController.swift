@@ -34,10 +34,8 @@ final class SessionController {
     /// The thinking levels the session's model offers (`get_available_thinking_levels`); empty until asked.
     private(set) var thinkingLevels: [String] = []
     var toast: Toast?
-    /// Text the composer should take back (a failed send, a cleared queue).
-    var composerRestore: String?
-    /// Images the composer should take back with a failed send.
-    var composerRestoreImages: [ImageAttachment] = []
+    /// What the composer holds, per session.
+    let composers = ComposerDrafts()
     /// A sheet or the review screen to open, asked for from outside the screen (the debug autopilot of CI's
     /// screenshots).
     var requestedSheet: SessionSheet?
@@ -54,7 +52,7 @@ final class SessionController {
     @ObservationIgnored private var pump: Task<Void, Never>?
     @ObservationIgnored private var pending: [JSON] = []
     @ObservationIgnored private var flushScheduled = false
-    @ObservationIgnored private var retryWaiter: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private let retryWait = RetryWait()
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private(set) var stopped = false
     /// Runs whose screen is open: the computer streams their conversation while they are watched
@@ -86,7 +84,7 @@ final class SessionController {
         RemoteBackend(config: RemoteConfig(
             hostKey: Base64Url.decode(hostId) ?? Data(),
             endpoints: endpoints,
-            identity: app.identity.keyPair(),
+            identity: { [identity = app.identity] in try identity.keyPair() },
             deviceName: app.deviceName,
             appVersion: app.appVersion,
             pairSecret: secret
@@ -121,9 +119,7 @@ final class SessionController {
     }
 
     func retryNow() {
-        let waiter = retryWaiter
-        retryWaiter = nil
-        waiter?.resume()
+        retryWait.resume()
     }
 
     /// The app came back to the foreground: a link that died while it was suspended is noticed now, not at the next
@@ -208,20 +204,8 @@ final class SessionController {
 
     /// Sleeps `seconds` (nil: until `retryNow`), or less when `retryNow` runs.
     private func waitForRetry(seconds: Int?) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            retryWaiter?.resume()
-            retryWaiter = continuation
-            if stopped {
-                retryNow()
-                return
-            }
-            if let seconds {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-                    self?.retryNow()
-                }
-            }
-        }
+        guard !stopped else { return }
+        await retryWait.wait(seconds: seconds)
     }
 
     /// A known computer that refused this phone without a secret: pair again with the scanned code's secret.
@@ -250,6 +234,7 @@ final class SessionController {
         case .handshakeTimeout: return "The computer took too long to answer."
         case .lost: return "The connection dropped."
         case .closed: return "Disconnected."
+        case .noIdentity: return detail ?? "This phone's key could not be read."
         }
     }
 
@@ -263,7 +248,9 @@ final class SessionController {
         host.endpoints = backend.config.endpoints
         if !hello.version.isEmpty { host.version = hello.version }
         host.lastConnectedAt = Date()
-        app.hosts.upsert(host)
+        if !app.hosts.upsert(host), existing == nil {
+            toast = Toast(text: "This computer has to be paired again next time: \(HostStore.notSaved)", kind: .error)
+        }
     }
 
     // MARK: State
@@ -278,8 +265,9 @@ final class SessionController {
         }
     }
 
-    private func mutate(_ change: (SessionState) -> SessionState) {
+    func mutate(_ change: (SessionState) -> SessionState) {
         state = change(state)
+        composers.show(state.sessionId)
     }
 
     /// Apply a frame's events, with consecutive token deltas of one block merged into one event first.
@@ -299,6 +287,7 @@ final class SessionController {
         }
         if let h = held { s = apply(s, h) }
         state = s
+        composers.show(s.sessionId)
         afterPublish()
     }
 
@@ -402,14 +391,14 @@ final class SessionController {
     /// Send a prompt. While the agent runs, `behavior` says whether it steers or waits as a follow-up.
     func send(_ text: String, images: [ImageAttachment] = [], behavior: StreamingBehavior = .steer) {
         let running = state.isRunning
+        let composer = composers.current
         app?.notifier.requestPermissionOnce()
         Task { [weak self] in
             guard let self else { return }
             // An extension command answers only when it finishes, after its dialogs: nothing waits on this.
             let response = await self.rpc.prompt(text, images: images, streamingBehavior: running ? behavior : nil)
             if !response.success, !self.stopped {
-                self.composerRestore = text
-                self.composerRestoreImages = images
+                composer.giveBack(text, images: images)
                 self.toast = Toast(text: response.error ?? "Not sent", kind: .error)
             }
         }
@@ -424,12 +413,13 @@ final class SessionController {
     }
 
     func clearQueue() {
+        let composer = composers.current
         Task { [weak self] in
             guard let self else { return }
             let response = await self.rpc.clearQueue()
             if response.success {
                 let text = (response.data?.strings("steering") ?? []) + (response.data?.strings("followUp") ?? [])
-                if !text.isEmpty { self.composerRestore = text.joined(separator: "\n\n") }
+                if !text.isEmpty { composer.giveBack(text.joined(separator: "\n\n")) }
             } else {
                 self.toast = Toast(text: response.error ?? "Could not clear the queue", kind: .error)
             }
@@ -616,28 +606,34 @@ final class SessionController {
 
     // MARK: Dialogs
 
-    func answer(_ dialog: DialogRequest, value: String) {
-        rpc.respond(dialog.id, value: value)
-        dismiss(dialog)
+    /// Each answer says whether it was sent. While the computer is not connected the dialog stays open, with what was
+    /// typed in it.
+    func answer(_ dialog: DialogRequest, value: String) -> Bool {
+        answered(dialog, sent: rpc.respond(dialog.id, value: value))
     }
 
-    func answer(_ dialog: DialogRequest, confirmed: Bool) {
-        rpc.respond(dialog.id, confirmed: confirmed)
-        dismiss(dialog)
+    func answer(_ dialog: DialogRequest, confirmed: Bool) -> Bool {
+        answered(dialog, sent: rpc.respond(dialog.id, confirmed: confirmed))
     }
 
-    func cancel(_ dialog: DialogRequest) {
-        rpc.cancelDialog(dialog.id)
-        dismiss(dialog)
+    func cancel(_ dialog: DialogRequest) -> Bool {
+        answered(dialog, sent: rpc.cancelDialog(dialog.id))
     }
 
-    private func dismiss(_ dialog: DialogRequest) {
+    /// Closes a dialog without an answer: the next snapshot shows it again if the computer still waits for one.
+    func close(_ dialog: DialogRequest) {
         mutate {
             var s = $0
             s.dialogs.removeAll { $0.id == dialog.id }
             return s
         }
+    }
+
+    private func answered(_ dialog: DialogRequest, sent: Bool) -> Bool {
+        guard sent else { return false }
+        close(dialog)
         if state.dialogs.isEmpty { app?.notifier.clearAnswer(hostId: hostId) }
+        return true
     }
 
     // MARK: Background

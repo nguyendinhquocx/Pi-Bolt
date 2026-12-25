@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream, streamSimple } from "../src/api/google-interactions.ts";
 import { GOOGLE_AI_ULTRA_MODELS } from "../src/providers/google-ai-ultra.models.ts";
 import type { FetchFunction } from "../src/types.ts";
@@ -70,6 +70,34 @@ describe("google-interactions stream", () => {
 		]);
 		expect(message.stopReason).toBe("toolUse");
 		expect(message.usage).toMatchObject({ input: 104, cacheRead: 10, output: 70, reasoning: 44, totalTokens: 184 });
+	});
+
+	it.each([
+		["whole", '{"path":"a.py"}', { path: "a.py" }, false],
+		["cut off", '{"path":"a.p', undefined, true],
+	])("reads %s tool input when the step is not stopped", async (_name, text, args, failed) => {
+		const fetch: FetchFunction = async () =>
+			sseResponse([
+				frame({
+					event_type: "step.start",
+					index: 0,
+					step: { type: "function_call", id: "call_1", name: "read_file", arguments: {} },
+				}),
+				frame({ event_type: "step.delta", index: 0, delta: { type: "arguments_delta", arguments: text } }),
+				frame({ event_type: "interaction.completed", interaction: { status: "requires_action" } }),
+			]);
+
+		const events = stream(model, context, { headers, fetch });
+		const ended: unknown[] = [];
+		for await (const event of events) if (event.type === "toolcall_end") ended.push(event.toolCall);
+		const message = await events.result();
+
+		expect(message.stopReason).toBe("toolUse");
+		const call = message.content[0];
+		if (call?.type !== "toolCall") throw new Error("expected a tool call");
+		expect(ended).toEqual([call]);
+		if (args) expect(call.arguments).toEqual(args);
+		expect(call.argumentsError !== undefined).toBe(failed);
 	});
 
 	it("fails a stream that closes before interaction.completed", async () => {
@@ -154,5 +182,86 @@ describe("google-interactions request timeout", () => {
 
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toContain("Google response headers timed out after 20ms");
+	});
+});
+
+describe("google-interactions strict tools", () => {
+	const send = async (strict: "require" | "prefer") => {
+		let body: { tools?: unknown[] } | undefined;
+		const fetch: FetchFunction = async (_url, init) => {
+			body = JSON.parse(String(init?.body));
+			return sseResponse([frame({ event_type: "interaction.completed", interaction: { status: "completed" } })]);
+		};
+		const tool = {
+			name: "list",
+			description: "List",
+			parameters: Type.Object({}),
+			constrainedSampling: { type: "json_schema" as const, strict },
+		};
+		const message = await stream(
+			model,
+			normalizeContext({ tools: [tool], messages: [{ role: "user", content: "Hi", timestamp: 0 }] }),
+			{ headers, fetch },
+		).result();
+		return { body, message };
+	};
+
+	it("fails before the request when a tool requires strict mode", async () => {
+		const { body, message } = await send("require");
+		expect(body).toBeUndefined();
+		expect(message.errorMessage).toContain('Tool "list" requires JSON-schema constrained sampling');
+	});
+
+	it("sends a tool that prefers strict mode as an ordinary one", async () => {
+		const { body, message } = await send("prefer");
+		expect(message.stopReason).toBe("stop");
+		expect(body?.tools).toEqual([
+			{ type: "function", name: "list", description: "List", parameters: { type: "object", properties: {} } },
+		]);
+	});
+});
+
+describe("google-interactions end of the response", () => {
+	const completed = frame({ event_type: "interaction.completed", interaction: { status: "completed" } });
+	const failed = frame({ event_type: "error", error: { message: "offline" } });
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it.each([
+		["the answer", completed, "stop"],
+		["an error", failed, "error"],
+	])("cancels a response that stays open after %s, without waiting for it", async (_name, last, stopReason) => {
+		vi.useFakeTimers();
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(encoder.encode(last)), cancel });
+
+		const message = await stream(model, context, { headers, fetch: async () => new Response(body) }).result();
+
+		expect(message.stopReason).toBe(stopReason);
+		expect(cancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(body.locked).toBe(false);
+	});
+
+	it("reads a response to its end, so that its connection can be used again", async () => {
+		const cancel = vi.fn();
+		let controller!: ReadableStreamDefaultController<Uint8Array>;
+		const body = new ReadableStream<Uint8Array>({
+			start(c) {
+				controller = c;
+				c.enqueue(encoder.encode(completed));
+			},
+			cancel,
+		});
+
+		await stream(model, context, { headers, fetch: async () => new Response(body) }).result();
+		controller.enqueue(encoder.encode("event: done\ndata: [DONE]\n\n"));
+		controller.close();
+
+		await vi.waitFor(() => expect(body.locked).toBe(false));
+		expect(cancel).not.toHaveBeenCalled();
 	});
 });

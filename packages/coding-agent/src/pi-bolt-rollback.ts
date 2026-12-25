@@ -5,7 +5,7 @@
  * install.ps1 copies it there first, since Windows does not let a running executable's folder be renamed). A rollback swaps
  * the two, so running it again goes forward again. It downloads nothing: both builds were checked when they were installed.
  * A rollback to an older release keeps automatic updates from installing the one it went back from again (only a newer one);
- * going forward again, or `pi-bolt update`, ends that.
+ * going forward again, or `pi-bolt update`, ends that. Undoing a compile, which stays on the release, does not.
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
@@ -57,19 +57,25 @@ const ASIDE = /\.pibolt-(old|new)$/;
  * running executable may be renamed but not replaced or deleted, and its folder not renamed at all. Each file of `current`
  * is renamed aside (as install.ps1 does, <file>.<stamp>.pibolt-old; the next install deletes what is left of those), and the
  * file of `previous` renamed into its place; the executable last. `current`'s files were copied first, to become `previous`.
+ * When a file cannot be moved, what was moved goes back and the error is thrown: both folders are as they were.
  */
 export function swapFolderContents(current: string, previous: string): void {
 	const stamp = Date.now();
 	const keep = `${current}.rollback-${stamp}`;
-	cpSync(current, keep, { recursive: true, filter: (source) => !ASIDE.test(source) });
+	const undo: (() => void)[] = [];
+	const move = (from: string, to: string): void => {
+		renameSync(from, to);
+		undo.push(() => renameSync(to, from));
+	};
 	try {
+		cpSync(current, keep, { recursive: true, filter: (source) => !ASIDE.test(source) });
 		const incoming = filesIn(previous).sort(
 			(a, b) => Number(/pi-bolt\.exe$/i.test(a)) - Number(/pi-bolt\.exe$/i.test(b)),
 		);
 		const wanted = new Set(incoming);
 		const aside = (file: string): void => {
 			const target = join(current, file);
-			if (existsSync(target)) renameSync(target, `${target}.${stamp}.pibolt-old`);
+			if (existsSync(target)) move(target, `${target}.${stamp}.pibolt-old`);
 		};
 		for (const file of filesIn(current)) {
 			if (!wanted.has(file) && !ASIDE.test(file)) aside(file);
@@ -77,9 +83,16 @@ export function swapFolderContents(current: string, previous: string): void {
 		for (const file of incoming) {
 			aside(file);
 			mkdirSync(dirname(join(current, file)), { recursive: true });
-			renameSync(join(previous, file), join(current, file));
+			move(join(previous, file), join(current, file));
 		}
 	} catch (error) {
+		try {
+			for (const back of undo.reverse()) back();
+		} catch (failure) {
+			throw new Error(
+				`${(error as Error).message}, and what was moved could not be put back (${(failure as Error).message}): the build that was in ${current} is in ${keep}`,
+			);
+		}
 		rmSync(keep, { recursive: true, force: true });
 		throw error;
 	}
@@ -97,12 +110,13 @@ export function swapFolderContents(current: string, previous: string): void {
 
 /**
  * Swaps the build in `current` (the folder of the running executable) with <current>.previous. Returns what was there and
- * what is there now; throws, changing nothing, when there is no previous build or it does not run.
+ * what is there now; throws, changing nothing, when there is no previous build or it does not run. `skipError`: the builds
+ * are swapped, but automatic updates could not be told to leave the newer release alone.
  */
 export function rollBackInstallation(
 	current: string,
 	platform: NodeJS.Platform = process.platform,
-): { from: string; to: string } {
+): { from: string; to: string; skipError?: string } {
 	const previous = `${current}.previous`;
 	if (!existsSync(previous)) {
 		throw new Error(
@@ -134,9 +148,15 @@ export function rollBackInstallation(
 		}
 		renameSync(swap, previous);
 	}
-	// (Back to an older release: automatic updates leave the newer one alone. Forward, or the same release: nothing is skipped.)
+	// (The same release, compiled or not: what automatic updates leave alone stays so.)
+	if (fromRelease && fromRelease === toRelease) return { from, to };
+	// (Back to an older release: automatic updates leave the newer one alone. Forward: nothing is skipped.)
 	const back = fromRelease && toRelease && isNewerPackageVersion(fromRelease, toRelease);
-	setSkippedRelease(dirname(current), back ? fromRelease : undefined);
+	try {
+		setSkippedRelease(dirname(current), back ? fromRelease : undefined);
+	} catch (error) {
+		return { from, to, skipError: error instanceof Error ? error.message : String(error) };
+	}
 	return { from, to };
 }
 
@@ -174,8 +194,13 @@ export function rollbackPiBolt(): number {
 		return 1;
 	}
 	try {
-		const { from, to } = rollBackInstallation(dirname(process.execPath));
+		const { from, to, skipError } = rollBackInstallation(dirname(process.execPath));
 		console.log(chalk.green(`Rolled back from ${from} to ${to}.`));
+		if (skipError) {
+			console.error(
+				chalk.yellow(`Warning: automatic updates could not be told which release to leave alone: ${skipError}`),
+			);
+		}
 		console.log(chalk.dim(`pi-bolt update --rollback again goes back to ${from}.`));
 		return 0;
 	} catch (error) {

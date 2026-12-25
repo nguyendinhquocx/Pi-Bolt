@@ -1,7 +1,7 @@
 /**
  * Verbatim copy of the diff and fuzzy-matching functions of src/core/tools/edit-diff.ts before the windowed
  * line diff and the ASCII normalization fast path. edit-diff-fast-path.test.ts checks the current
- * implementation against it. Only the file-reading helpers (computeEditsDiff, computeEditDiff) are left out.
+ * implementation against it. Changed since: an oldText that normalizes to nothing only matches exactly. Only the file-reading helpers (computeEditsDiff, computeEditDiff) are left out.
  */
 
 import * as Diff from "diff";
@@ -134,7 +134,10 @@ export function applyReplacementsPreservingUnchangedLines(
 ): string {
 	const originalLines = splitLinesWithEndings(originalContent);
 	const baseLines = getLineSpans(baseContent);
-	if (originalLines.length !== baseLines.length) {
+	// A final whitespace-only line without a line break disappears during normalization.
+	const lastLine = originalContent.slice(originalContent.lastIndexOf("\n") + 1);
+	const dropped = lastLine.length > 0 && (baseContent === "" || baseContent.endsWith("\n")) ? 1 : 0;
+	if (originalLines.length - dropped !== baseLines.length) {
 		throw new Error("Cannot preserve unchanged lines because the base content has a different line count.");
 	}
 
@@ -218,7 +221,7 @@ export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResul
 	// Try fuzzy match - work entirely in normalized space
 	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
-	const fuzzyIndex = fuzzyContent.indexOf(fuzzyOldText);
+	const fuzzyIndex = fuzzyOldText.length === 0 ? -1 : fuzzyContent.indexOf(fuzzyOldText);
 
 	if (fuzzyIndex === -1) {
 		return {
@@ -243,8 +246,9 @@ export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResul
 }
 
 /** Occurrences of `oldText` in `fuzzyContent`, which is already fuzzy-normalized. */
-function countOccurrences(fuzzyContent: string, oldText: string): number {
+function countOccurrences(content: string, fuzzyContent: string, oldText: string): number {
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+	if (fuzzyOldText.length === 0) return content.split(oldText).length - 1;
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
@@ -326,7 +330,7 @@ export function applyEditsToNormalizedContent(
 		}
 
 		// normalizeForFuzzyMatch is idempotent, so this is the normalized replacement base either way.
-		const occurrences = countOccurrences(fuzzyContent, edit.oldText);
+		const occurrences = countOccurrences(normalizedContent, fuzzyContent, edit.oldText);
 		if (occurrences > 1) {
 			throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
 		}

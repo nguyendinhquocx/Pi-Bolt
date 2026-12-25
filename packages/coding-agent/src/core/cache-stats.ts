@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, getCostRates } from "@earendil-works/pi-ai";
 import type { FileEntry, SessionEntry } from "./session-manager.ts";
 
 /**
@@ -29,18 +29,26 @@ export interface CacheWasteTotals {
 	missCount: number;
 }
 
+interface CacheReadRate {
+	cacheRead: number;
+}
+
 /** Minimal pricing lookup, satisfied by ModelRuntime. Cost is $/million tokens. */
 export interface ModelPriceSource {
-	getModel(provider: string, modelId: string): { cost: { cacheRead: number } } | undefined;
+	getModel(
+		provider: string,
+		modelId: string,
+	): { cost: CacheReadRate & { tiers?: readonly (CacheReadRate & { inputTokensAbove: number })[] } } | undefined;
 }
 
 /** The last request seen by the scan; everything in its prompt should be cached. */
 interface PreviousRequest {
 	promptTokens: number;
+	provider: string;
 	modelKey: string;
 	timestamp: number;
 	/**
-	 * Sticky: some earlier request in this scan segment reported cache activity.
+	 * Sticky: some earlier request to this provider in this scan segment reported cache activity.
 	 * Distinguishes a total miss on a cache-read-only provider (OpenAI-style,
 	 * writes unreported) from a provider that never reports caching at all.
 	 */
@@ -50,8 +58,9 @@ interface PreviousRequest {
 /**
  * Compute the cache miss for one assistant message relative to the previous
  * request. Returns undefined when nothing is counted: first turn, after a
- * reset, no cache activity ever reported (provider without cache support), or
- * miss below the noise floor.
+ * reset, no cache activity ever reported (provider without cache support), a
+ * message without usage (imported sessions can have them), or miss below the
+ * noise floor.
  */
 function detectMiss(
 	prev: PreviousRequest | undefined,
@@ -59,6 +68,7 @@ function detectMiss(
 	models: ModelPriceSource,
 ): CacheMiss | undefined {
 	const usage = message.usage;
+	if (!usage) return undefined;
 	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	// A zero-cache turn only counts when cache activity was reported before:
 	// on cache-read-only providers that is a total miss, while on providers
@@ -76,10 +86,13 @@ function detectMiss(
 	// from this message's own cost breakdown.
 	const paidTokens = usage.input + usage.cacheWrite;
 	const paidPerToken = paidTokens > 0 ? (usage.cost.input + usage.cost.cacheWrite) / paidTokens : 0;
-	const readPerToken =
-		usage.cacheRead > 0
-			? usage.cost.cacheRead / usage.cacheRead
-			: (models.getModel(message.provider, message.model)?.cost.cacheRead ?? 0) / 1_000_000;
+	let readPerToken: number;
+	if (usage.cacheRead > 0) {
+		readPerToken = usage.cost.cacheRead / usage.cacheRead;
+	} else {
+		const cost = models.getModel(message.provider, message.model)?.cost;
+		readPerToken = cost ? getCostRates<CacheReadRate>(cost, promptTokens).cacheRead / 1_000_000 : 0;
+	}
 
 	return {
 		missedTokens,
@@ -98,15 +111,18 @@ function servedModelKey(message: AssistantMessage): string {
 	return `${message.provider}/${message.responseModel ?? message.model}`;
 }
 
-function asPreviousRequest(message: AssistantMessage, reportedCache: boolean): PreviousRequest | undefined {
+function asPreviousRequest(message: AssistantMessage, prev: PreviousRequest | undefined): PreviousRequest | undefined {
 	const usage = message.usage;
+	if (!usage) return undefined;
 	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	if (promptTokens <= 0) return undefined;
 	return {
 		promptTokens,
+		provider: message.provider,
 		modelKey: servedModelKey(message),
 		timestamp: message.timestamp,
-		reportedCache: reportedCache || usage.cacheRead + usage.cacheWrite > 0,
+		reportedCache:
+			usage.cacheRead + usage.cacheWrite > 0 || (prev?.provider === message.provider && prev.reportedCache),
 	};
 }
 
@@ -114,13 +130,14 @@ function asPreviousRequest(message: AssistantMessage, reportedCache: boolean): P
 function nextRequest(prev: PreviousRequest | undefined, entry: FileEntry): PreviousRequest | undefined {
 	if (entry.type === "compaction" || entry.type === "branch_summary") return undefined;
 	if (entry.type === "message" && entry.message.role === "assistant") {
-		return asPreviousRequest(entry.message, prev?.reportedCache ?? false) ?? prev;
+		return asPreviousRequest(entry.message, prev) ?? prev;
 	}
 	if (entry.type === "usage" && entry.kind === "cache_warm") {
 		const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
 		if (promptTokens > 0) {
 			return {
 				promptTokens,
+				provider: entry.provider,
 				modelKey: `${entry.provider}/${entry.model}`,
 				timestamp: Date.parse(entry.timestamp),
 				reportedCache: true,

@@ -90,6 +90,75 @@ function createDeferred(): {
 }
 
 describe("Agent", () => {
+	it("keeps the messages it was given when the caller uses its array again", async () => {
+		const requests: unknown[][] = [];
+		const agent = new Agent({
+			streamFn: (_model, context) => {
+				requests.push(context.messages.map((message) => message.content));
+				const stream = createAssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") });
+				return stream;
+			},
+		});
+		const batch = [createUserMessage("submitted")];
+
+		const run = agent.prompt(batch);
+		batch[0] = createUserMessage("next draft");
+		await run;
+
+		expect(requests).toEqual([["submitted"]]);
+		expect(agent.state.messages[0]).toMatchObject({ content: "submitted" });
+	});
+
+	it("names the model a failed request went to", async () => {
+		const selected = getModel("openai", "gpt-4o");
+		const routed = getModel("anthropic", "claude-sonnet-4-6");
+		let redirect = true;
+		const agent = new Agent({
+			initialState: { model: selected },
+			prepareRequest: () => {
+				if (!redirect) throw new Error("not prepared");
+				return { model: routed };
+			},
+			streamFn: () => {
+				throw new Error("connection failed");
+			},
+		});
+
+		await agent.prompt("one");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			errorMessage: "connection failed",
+			api: routed.api,
+			provider: routed.provider,
+			model: routed.id,
+		});
+
+		// No request was made: the selected model.
+		redirect = false;
+		await agent.prompt("two");
+		expect(agent.state.messages.at(-1)).toMatchObject({ errorMessage: "not prepared", model: selected.id });
+	});
+
+	it("runs queued messages after a transcript that ends with a user message", async () => {
+		const requests: unknown[][] = [];
+		const agent = new Agent({
+			initialState: { messages: [createUserMessage("unanswered")] },
+			streamFn: (_model, context) => {
+				requests.push(context.messages.filter((m) => m.role === "user").map((message) => message.content));
+				const stream = createAssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") });
+				return stream;
+			},
+		});
+
+		expect(await agent.runQueuedMessages()).toBe(false);
+		agent.followUp(createUserMessage("queued"));
+		expect(await agent.runQueuedMessages()).toBe(true);
+
+		expect(requests).toEqual([["unanswered", "queued"]]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
 	it("uses the configured default when a legacy caller omits streamFn", async () => {
 		let calls = 0;
 		setDefaultStreamFn(() => {
@@ -636,6 +705,222 @@ describe("Agent", () => {
 		}
 	});
 
+	it("keeps the reply a provider gives to the cancel out of a run whose listener failed", async () => {
+		const agent = new Agent({
+			streamFn: (_model, _context, options) => {
+				const stream = createAssistantMessageEventStream();
+				const partial = createAssistantMessage("part");
+				options?.signal?.addEventListener("abort", () => {
+					stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } });
+				});
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial });
+					stream.push({ type: "text_start", contentIndex: 0, partial });
+					// (Later, when the loop waits for it: it is delivered from inside push().)
+					setImmediate(() => stream.push({ type: "text_delta", contentIndex: 0, delta: "part", partial }));
+				});
+				return stream;
+			},
+		});
+		agent.subscribe((event) => {
+			if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+			throw new Error("listener failed");
+		});
+		await agent.prompt("hello");
+		const replies = agent.state.messages.filter((message) => message.role === "assistant");
+		expect(replies.map((message) => message.errorMessage)).toEqual(["listener failed"]);
+	});
+
+	it("ends a run whose listener failed only after its other parallel tools", async () => {
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const slow: AgentTool = {
+			...createTool("slow"),
+			execute: async () => {
+				await gate;
+				return { content: [{ type: "text", text: "slow" }], details: {} };
+			},
+		};
+		const agent = new Agent({
+			initialState: { tools: [createTool("fast"), slow] },
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = createAssistantToolUseMessage([
+						{ type: "toolCall", id: "call-fast", name: "fast", arguments: {} },
+						{ type: "toolCall", id: "call-slow", name: "slow", arguments: {} },
+					]);
+					stream.push({ type: "done", reason: "toolUse", message });
+				});
+				return stream;
+			},
+		});
+		const events: string[] = [];
+		agent.subscribe((event) => {
+			events.push(event.type === "tool_execution_end" ? `${event.type}:${event.toolCallId}` : event.type);
+			if (event.type === "tool_execution_end" && event.toolCallId === "call-fast") {
+				setImmediate(release);
+				throw new Error("listener failed");
+			}
+		});
+
+		await agent.prompt("hello");
+		await gate;
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(events).toContain("tool_execution_end:call-slow");
+		expect(events.at(-1)).toBe("agent_end");
+		expect(agent.state.errorMessage).toBe("listener failed");
+	});
+
+	it("lists a tool call as pending until the last call of its ID has ended", async () => {
+		const gate = createDeferred();
+		const slow: AgentTool = {
+			...createTool("slow"),
+			execute: async () => {
+				await gate.promise;
+				return { content: [{ type: "text", text: "slow" }], details: {} };
+			},
+		};
+		const agent = new Agent({
+			initialState: { tools: [createTool("fast"), slow] },
+			finishTurn: () => ({ action: "end" }),
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				const message = createAssistantToolUseMessage([
+					{ type: "toolCall", id: "call-1", name: "fast", arguments: {} },
+					{ type: "toolCall", id: "call-1", name: "slow", arguments: {} },
+				]);
+				stream.push({ type: "done", reason: "toolUse", message });
+				return stream;
+			},
+		});
+		const pending: [string, boolean][] = [];
+		agent.subscribe((event) => {
+			if (event.type !== "tool_execution_end") return;
+			pending.push([event.toolName, agent.state.pendingToolCalls.has("call-1")]);
+			gate.resolve();
+		});
+
+		await agent.prompt("hello");
+		expect(pending).toEqual([
+			["fast", true],
+			["slow", false],
+		]);
+	});
+
+	it.each([
+		["a synchronous listener", false, false],
+		["an async listener", true, false],
+		["a listener after the user's cancel", false, true],
+	])("cancels the other parallel tools at once when %s fails", async (_name, isAsync, userCancels) => {
+		const endless: AgentTool = {
+			...createTool("endless"),
+			execute: (_id, _args, signal) =>
+				new Promise((_resolve, reject) => {
+					const stop = () => reject(new Error("tool cancelled"));
+					if (signal?.aborted) stop();
+					else signal?.addEventListener("abort", stop, { once: true });
+				}),
+		};
+		const agent = new Agent({
+			initialState: { tools: [createTool("fast"), endless] },
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = createAssistantToolUseMessage([
+						{ type: "toolCall", id: "call-fast", name: "fast", arguments: {} },
+						{ type: "toolCall", id: "call-endless", name: "endless", arguments: {} },
+					]);
+					stream.push({ type: "done", reason: "toolUse", message });
+				});
+				return stream;
+			},
+		});
+		const ended: string[] = [];
+		agent.subscribe((event) => {
+			if (event.type !== "tool_execution_end") return;
+			ended.push(event.toolCallId);
+			if (event.toolCallId !== "call-fast") return;
+			if (userCancels) agent.abort();
+			if (isAsync) return Promise.resolve().then(() => Promise.reject(new Error("listener failed")));
+			throw new Error("listener failed");
+		});
+
+		await agent.prompt("hello");
+		expect(ended).toEqual(["call-fast", "call-endless"]);
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			stopReason: userCancels ? "aborted" : "error",
+			errorMessage: "listener failed",
+		});
+	});
+
+	it("goes on when a listener fails on a tool's progress update", async () => {
+		const tool: AgentTool = {
+			...createTool("progress"),
+			execute: async (_id, _args, signal, onUpdate) => {
+				onUpdate?.({ content: [{ type: "text", text: "half" }], details: {} });
+				return { content: [{ type: "text", text: String(signal?.aborted) }], details: {} };
+			},
+		};
+		let requests = 0;
+		const agent = new Agent({
+			initialState: { tools: [tool] },
+			streamFn: () => {
+				const stream = createAssistantMessageEventStream();
+				const first = requests++ === 0;
+				queueMicrotask(() => {
+					const message = first
+						? createAssistantToolUseMessage([{ type: "toolCall", id: "call", name: "progress", arguments: {} }])
+						: createAssistantMessage("done");
+					stream.push({ type: "done", reason: first ? "toolUse" : "stop", message });
+				});
+				return stream;
+			},
+		});
+		agent.subscribe((event) => {
+			if (event.type === "tool_execution_update") throw new Error("listener failed");
+		});
+
+		await agent.prompt("hello");
+		expect(requests).toBe(2);
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(agent.state.messages.find((message) => message.role === "toolResult")).toMatchObject({
+			content: [{ type: "text", text: "false" }],
+		});
+	});
+
+	it("cancels the request of a run that ends because a listener failed", async () => {
+		let requestSignal: AbortSignal | undefined;
+		const agent = new Agent({
+			streamFn: (_model, _context, options) => {
+				requestSignal = options?.signal;
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					// The reply starts and goes on: nothing ends it.
+					stream.push({ type: "start", partial: createAssistantMessage("") });
+				});
+				return stream;
+			},
+		});
+		const signals: boolean[] = [];
+		agent.subscribe((event, signal) => {
+			if (event.type === "agent_end") signals.push(signal.aborted);
+			if (event.type === "message_start" && event.message.role === "assistant" && signals.length === 0) {
+				signals.push(signal.aborted);
+				throw new Error("listener failed");
+			}
+		});
+
+		await agent.prompt("hello");
+		expect(agent.state.errorMessage).toBe("listener failed");
+		expect(requestSignal?.aborted).toBe(true);
+		expect(signals).toEqual([false, true]);
+		// The run failed, it was not cancelled by the user.
+		expect(agent.state.messages.at(-1)).toMatchObject({ stopReason: "error", errorMessage: "listener failed" });
+	});
+
 	it("should pass the active abort signal to subscribers", async () => {
 		let receivedSignal: AbortSignal | undefined;
 		const agent = new Agent({
@@ -1059,6 +1344,39 @@ describe("Agent", () => {
 		} else {
 			expect(requests[0]).toContain("Steering 2");
 		}
+	});
+
+	it("keeps a steering message when the preparation of the next turn fails", async () => {
+		let requests = 0;
+		const agent = new Agent({
+			initialState: { tools: [createTool("echo")] },
+			prepareNextTurn: async () => {
+				agent.steer(createUserMessage("second"));
+				throw new Error("no space left");
+			},
+			streamFn: () => {
+				requests++;
+				agent.steer(createUserMessage("first"));
+				const stream = createAssistantMessageEventStream();
+				const message = createAssistantToolUseMessage([
+					{ type: "toolCall", id: "call_1", name: "echo", arguments: {} },
+				]);
+				stream.push({ type: "done", reason: "toolUse", message });
+				return stream;
+			},
+		});
+		const turns: string[] = [];
+		agent.subscribe((event) => {
+			if (event.type === "turn_start" || event.type === "turn_end") turns.push(event.type);
+		});
+		await agent.prompt("go");
+		expect(requests).toBe(1);
+		expect(turns).toEqual(["turn_start", "turn_end", "turn_start", "turn_end"]);
+		expect(agent.state.errorMessage).toBe("no space left");
+		const texts = agent.state.messages.flatMap((message) => (message.role === "user" ? [message.content] : []));
+		expect(texts).toEqual([[{ type: "text", text: "go" }], "first"]);
+		// Queued later: still in the queue.
+		expect(agent.hasQueuedMessages()).toBe(true);
 	});
 
 	it("keeps legacy prepareNextTurn signal callback behavior", async () => {

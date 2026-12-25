@@ -137,6 +137,26 @@ describe("AgentSession compaction characterization", () => {
 		}
 	});
 
+	it("counts replaced system sections as the model's requests hold them", async () => {
+		const harness = await createHarness({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
+		harnesses.push(harness);
+		const section = (text: string) =>
+			harness.sessionManager.appendMessage({
+				role: "system",
+				content: "",
+				sections: { project: text.repeat(40_000) },
+				timestamp: Date.now(),
+			});
+		section("a");
+		harness.sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+		harness.sessionManager.appendMessage(createAssistant(harness, { stopReason: "stop", totalTokens: 12_000 }));
+		section("b");
+		expect(harness.session.getContextUsage()?.tokens).toBe(12_000);
+
+		Object.assign(harness.session.model!, { compat: { supportsMidConvoSystemMessages: true } });
+		expect(harness.session.getContextUsage()?.tokens).toBe(22_000);
+	});
+
 	it("reports the newly saved checkpoint when manual and automatic compactions reuse a summary", async () => {
 		const reported: string[] = [];
 		const harness = await createHarness({
@@ -305,6 +325,114 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(getUserTexts(harness)).toContain("queued after compaction");
 		expect(harness.session.getLastAssistantText()).toBe("queued response");
+	});
+
+	/** A session of two answers, whose third is the summary `release` lets through. */
+	async function createHeldSummary() {
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					// (Two compactions at a time: the end of the first one takes a while.)
+					pi.on("session_compact_failed", () => new Promise<void>((resolve) => setImmediate(resolve)));
+				},
+			],
+		});
+		harnesses.push(harness);
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		harness.setResponses([
+			fauxAssistantMessage("one"),
+			fauxAssistantMessage("two"),
+			async () => {
+				await held;
+				return fauxAssistantMessage("a summary");
+			},
+			async () => {
+				await held;
+				return fauxAssistantMessage("another summary");
+			},
+		]);
+		await harness.session.prompt("first");
+		await harness.session.prompt("second");
+		return { harness, release };
+	}
+
+	it("runs one of two manual compactions started at a time", async () => {
+		const { harness, release } = await createHeldSummary();
+		const both = Promise.allSettled([harness.session.compact(), harness.session.compact()]);
+		release();
+		const results = await both;
+		expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+		expect(results.find((result) => result.status === "rejected")?.reason).toMatchObject({
+			message: "Compaction cancelled",
+		});
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(2);
+		expect(harness.eventsOfType("compaction_end")).toHaveLength(2);
+		expect(harness.session.isIdle).toBe(true);
+	});
+
+	it("does not put its summary of one branch on another that is being switched to", async () => {
+		let navigation: Promise<unknown> = Promise.resolve();
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async ({ preparation }) => {
+						await navigation;
+						const { firstKeptEntryId, tokensBefore } = preparation;
+						return { compaction: { summary: "of the first branch", firstKeptEntryId, tokensBefore } };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		harness.setResponses([
+			fauxAssistantMessage("one"),
+			fauxAssistantMessage("two"),
+			fauxAssistantMessage("a summary"),
+		]);
+		await session.prompt("first");
+		const target = sessionManager.getLeafId()!;
+		await session.prompt("second");
+
+		const compaction = session.compact();
+		navigation = session.navigateTree(target, { summarize: true }).catch(() => {});
+		await Promise.allSettled([compaction, navigation]);
+		// (The entry a compaction keeps is one of its branch.)
+		const branch = sessionManager.getBranch();
+		for (const entry of branch) {
+			if (entry.type === "compaction") expect(branch.map(({ id }) => id)).toContain(entry.firstKeptEntryId);
+		}
+		expect(session.isIdle).toBe(true);
+	});
+
+	it("stays on its branch when an extension summarizes it though the navigation was cancelled", async () => {
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_tree", async () => {
+						harness.session.abortBranchSummary();
+						return { summary: { summary: "from the extension" } };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+		await harness.session.prompt("first");
+		const target = harness.sessionManager.getLeafId()!;
+		await harness.session.prompt("second");
+		const leaf = harness.sessionManager.getLeafId();
+		expect(await harness.session.navigateTree(target, { summarize: true })).toEqual({
+			cancelled: true,
+			aborted: true,
+		});
+		expect(harness.sessionManager.getLeafId()).toBe(leaf);
 	});
 
 	it("throws when compacting without a model", async () => {
@@ -507,6 +635,85 @@ describe("AgentSession compaction characterization", () => {
 			willRetry: true,
 		});
 		expect(harness.session.getLastAssistantText()).toBe("completed response");
+	});
+
+	// Upstream #12076: with nothing to compact, the answer was taken out of the context and the run ended unsaid.
+	it.each(["partial answer", "x".repeat(120_000)])(
+		"keeps a cut-off answer when there is nothing to compact",
+		async (text) => {
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 200_000, maxTokens: 64_000 }],
+			});
+			harnesses.push(harness);
+			harness.setResponses([fauxAssistantMessage(text, { stopReason: "length" }), fauxAssistantMessage("more")]);
+
+			await harness.session.prompt("hi");
+			expect(harness.session.getLastAssistantText()).toBe(text);
+			expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+
+			await harness.session.prompt("continue");
+			expect(harness.session.messages.map((message) => message.role)).toEqual([
+				"system",
+				"user",
+				"assistant",
+				"user",
+				"assistant",
+			]);
+		},
+	);
+
+	it.each([
+		["empty", fauxAssistantMessage(" "), "the summary is empty"],
+		["cut off", fauxAssistantMessage("## Goal", { stopReason: "aborted" }), "the summary was cut off"],
+	])("keeps the conversation when the summary is %s", async (_name, summary, reason) => {
+		const harness = await createHarness({ settings: { compaction: { keepRecentTokens: 1 } } });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), summary, summary]);
+		await harness.session.prompt("first instruction");
+		await harness.session.prompt("second instruction");
+
+		await expect(harness.session.compact()).rejects.toThrow(reason);
+		expect(getUserTexts(harness)).toEqual(["first instruction", "second instruction"]);
+	});
+
+	// Upstream #9051: the retry ran without what a session_compact handler put back into the context.
+	it("gives the overflow retry the context a session_compact handler restores", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "overflow compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+					pi.on("session_compact", () => {
+						pi.sendMessage(
+							{ customType: "state", content: "restored state", display: false },
+							{ triggerTurn: false },
+						);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		let retried = "";
+		harness.setResponses([
+			fauxAssistantMessage("partial response", { stopReason: "length" }),
+			(context) => {
+				retried = JSON.stringify(context.messages);
+				return fauxAssistantMessage("completed response");
+			},
+		]);
+
+		await harness.session.prompt("x".repeat(5000));
+
+		expect(retried).toContain("restored state");
+		expect(harness.session.messages.filter((message) => message.role === "custom")).toHaveLength(1);
 	});
 
 	// Regression coverage for #8133: model overrides must also apply between assistant turns.
@@ -783,6 +990,23 @@ describe("AgentSession compaction characterization", () => {
 		harness.session.abortCompaction();
 
 		await compactExpectation;
+	});
+
+	it.each(["abort", "dispose"] as const)("does not compact after %s() in the same instant", async (stop) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const requests = useSummaryStreamFn(harness, "summary");
+
+		const cancelled = expect(harness.session.compact()).rejects.toThrow("Compaction cancelled");
+		if (stop === "abort") await harness.session.abort();
+		else harness.session.dispose();
+		await cancelled;
+		expect(requests()).toBe(0);
+		expect(harness.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+		if (stop === "dispose") return;
+
+		await expect(harness.session.compact()).resolves.toMatchObject({ summary: expect.stringContaining("summary") });
 	});
 
 	// Regression test for #8920.

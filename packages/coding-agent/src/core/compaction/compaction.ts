@@ -7,7 +7,9 @@
 
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
+	clearSessionRequestCaches,
 	contentText,
+	countReplacedSystemChars,
 	getCurrentSystemMessage,
 	type Message,
 	normalizeContext,
@@ -41,7 +43,7 @@ import { combineUsage } from "../usage-totals.ts";
 import {
 	computeFileLists,
 	createFileOps,
-	extractFileOpsFromMessage,
+	extractFileOpsFromMessages,
 	type FileOperations,
 	formatFileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
@@ -84,9 +86,7 @@ function extractFileOperations(
 	}
 
 	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
+	extractFileOpsFromMessages(messages, fileOps);
 
 	return fileOps;
 }
@@ -214,15 +214,19 @@ function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; in
 /**
  * Estimate context tokens from messages, using the last assistant usage when available.
  * If there are messages after the last usage, estimate their tokens with estimateTokens.
+ *
+ * `keepsLaterSystemMessages` says whether the model's requests keep later system messages in place. If not, a later
+ * section or tool declaration takes the place of the earlier one, and only the difference counts: `trailingTokens` is
+ * negative when the messages after the last usage make the prompt shorter.
  */
-export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+export function estimateContextTokens(
+	messages: AgentMessage[],
+	keepsLaterSystemMessages = false,
+): ContextUsageEstimate {
 	const usageInfo = getLastAssistantUsageInfo(messages);
 
 	if (!usageInfo) {
-		let estimated = 0;
-		for (const message of messages) {
-			estimated += estimateTokens(message);
-		}
+		const estimated = estimateMessagesFrom(messages, 0, keepsLaterSystemMessages);
 		return {
 			tokens: estimated,
 			usageTokens: 0,
@@ -231,18 +235,27 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 		};
 	}
 
-	return estimateFromAssistantUsage(messages, usageInfo);
+	return estimateFromAssistantUsage(messages, usageInfo, keepsLaterSystemMessages);
+}
+
+/** Estimated tokens that the messages from `start` on add to the context. */
+function estimateMessagesFrom(messages: AgentMessage[], start: number, keepsLaterSystemMessages: boolean): number {
+	let tokens = 0;
+	for (let i = start; i < messages.length; i++) tokens += estimateTokens(messages[i]);
+	if (keepsLaterSystemMessages) return tokens;
+	return tokens - Math.floor(countReplacedSystemChars(messages, start) / 4);
 }
 
 function estimateFromAssistantUsage(
 	messages: AgentMessage[],
 	usageInfo: { usage: Usage; index: number },
+	keepsLaterSystemMessages: boolean,
 ): ContextUsageEstimate {
 	const usageTokens = calculateContextTokens(usageInfo.usage);
-	let trailingTokens = 0;
-	for (let i = usageInfo.index + 1; i < messages.length; i++) {
-		trailingTokens += estimateTokens(messages[i]);
-	}
+	const trailingTokens = Math.max(
+		-usageTokens,
+		estimateMessagesFrom(messages, usageInfo.index + 1, keepsLaterSystemMessages),
+	);
 
 	return {
 		tokens: usageTokens + trailingTokens,
@@ -252,12 +265,25 @@ function estimateFromAssistantUsage(
 	};
 }
 
+/**
+ * Whether no response follows the target of the context edit `editId` up to the edit, nor is the target: it was a failed
+ * attempt omitted before its retry, or a message not sent yet, so the usage of an earlier response still holds.
+ */
+function editsAfterLastResponse(projection: SessionProjection, editId: string, targetId: string): boolean {
+	let i = projection.entries.findIndex((entry) => entry.sourceEntry.id === editId);
+	for (; i >= 0 && projection.entries[i].messages[0]?.role !== "assistant"; i--) {
+		if (projection.entries[i].sourceEntry.id === targetId) return true;
+	}
+	return false;
+}
+
 /** Estimate projected context without trusting usage captured before a later edit or compaction. */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
 	branchEntries: SessionEntry[],
+	keepsLaterSystemMessages = false,
 ): ContextUsageEstimate {
-	const estimate = estimateContextTokens(projection.messages);
+	const estimate = estimateContextTokens(projection.messages, keepsLaterSystemMessages);
 	if (estimate.lastUsageIndex !== null) {
 		let projectedMessageIndex = 0;
 		let usageEntryId: string | undefined;
@@ -274,7 +300,10 @@ export function estimateProjectedContextTokens(
 		let latestInvalidatingEntryIndex = -1;
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
 			const entry = branchEntries[i];
-			if (entry.type === "context_edit" || entry.type === "compaction") {
+			if (
+				entry.type === "compaction" ||
+				(entry.type === "context_edit" && !editsAfterLastResponse(projection, entry.id, entry.targetId))
+			) {
 				latestInvalidatingEntryIndex = i;
 				break;
 			}
@@ -290,6 +319,7 @@ export function estimateProjectedContextTokens(
 export function estimateSessionContextUsage(
 	messages: AgentMessage[],
 	boundaries: ProjectionUsageBoundaries,
+	keepsLaterSystemMessages = false,
 ): {
 	tokens: number;
 	knownAfterCompaction: boolean;
@@ -297,7 +327,7 @@ export function estimateSessionContextUsage(
 	const info = getLastAssistantUsageInfo(messages);
 	const tokens =
 		info && info.index >= boundaries.afterInvalidation
-			? estimateFromAssistantUsage(messages, info).tokens
+			? estimateFromAssistantUsage(messages, info, keepsLaterSystemMessages).tokens
 			: estimateEffectiveMessageTokens(messages);
 	return {
 		tokens,
@@ -415,7 +445,7 @@ export function estimateTokens(message: AgentMessage): number {
 }
 
 /** Keep the start and end of `text` within `maxChars`, with a marker for the omitted middle. */
-function truncateMiddle(text: string, maxChars: number): string {
+export function truncateMiddle(text: string, maxChars: number): string {
 	const half = Math.floor(maxChars / 2);
 	const head = splitIndex(text, half);
 	const tail = tailStart(text, half);
@@ -569,6 +599,9 @@ export function findCutPoint(
 		}
 	}
 
+	// Whether the first kept message starts a turn (the metadata included below does not decide it)
+	const startsTurn = isTurnStartEntry(entries[cutIndex]);
+
 	// Scan backwards from cutIndex to include adjacent metadata entries that do not affect context.
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
@@ -579,9 +612,6 @@ export function findCutPoint(
 		cutIndex--;
 	}
 
-	// Determine if this is a split turn
-	const cutEntry = entries[cutIndex];
-	const startsTurn = isTurnStartEntry(cutEntry);
 	const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
 
 	return {
@@ -680,6 +710,17 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	if (response.stopReason === "length") {
 		return `${label} failed: generation hit the token cap and the summary is incomplete`;
 	}
+	if (response.stopReason === "aborted") {
+		return `${label} failed: the summary was cut off`;
+	}
+	// (An answer with a tool call has its own message, from the callers.)
+	if (
+		response.stopReason === "stop" &&
+		contentText(response.content).trim() === "" &&
+		!response.content.some((block) => block.type === "toolCall")
+	) {
+		return `${label} failed: the summary is empty`;
+	}
 	return undefined;
 }
 
@@ -733,7 +774,7 @@ function createSummarizationOptions(
  * single LLM call in {@link retryAssistantCall} so transient stream drops (e.g.
  * `terminated`, socket close) honor the configured retry policy instead of failing
  * the whole compaction on the first attempt. Deterministic errors and aborts return
- * immediately (see {@link retryAssistantCall}).
+ * immediately (see {@link retryAssistantCall}). The returned usage covers every attempt.
  */
 export async function completeSummarization(
 	model: Model<any>,
@@ -745,24 +786,36 @@ export async function completeSummarization(
 ): Promise<AssistantMessage> {
 	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
 	// callers without a session ID, including branch summaries, receive a fresh routing ID.
-	const requestOptions: SimpleStreamOptions = {
-		...options,
-		cacheRetention: "none",
-		sessionId: options.sessionId ?? uuidv7(),
-	};
-	const produce = async (attemptOptions: SimpleStreamOptions): Promise<AssistantMessage> =>
-		streamFn
+	const sessionId = options.sessionId ?? uuidv7();
+	const requestOptions: SimpleStreamOptions = { ...options, cacheRetention: "none", sessionId };
+	let usage: Usage | undefined;
+	const produce = async (attemptOptions: SimpleStreamOptions): Promise<AssistantMessage> => {
+		const response = await (streamFn
 			? (await streamFn(model, context, attemptOptions)).result()
-			: completeSimple(model, context, attemptOptions);
-	const response = await retryAssistantCall(() => produce(requestOptions), retry, requestOptions.signal, callbacks);
-	// Reasoning shares the summary's output cap on some providers and can use all of it (#9512).
-	// Summarize once more without reasoning instead of failing the compaction.
-	if (response.stopReason !== "length" || !requestOptions.reasoning) {
+			: completeSimple(model, context, attemptOptions));
+		// (A failed attempt that reports no tokens has nothing to add.)
+		usage = usage && calculateContextTokens(usage) > 0 ? combineUsage(usage, response.usage) : response.usage;
 		return response;
+	};
+	const send = (attemptOptions: SimpleStreamOptions): Promise<AssistantMessage> =>
+		retryAssistantCall(() => produce(attemptOptions), retry, requestOptions.signal, callbacks);
+	const { reasoning, ...withoutReasoning } = requestOptions;
+	const { maxTokens, ...uncapped } = withoutReasoning;
+	try {
+		let response = await send(requestOptions);
+		// Reasoning shares the summary's output cap on some providers and can use all of it (#9512).
+		// Summarize once more without reasoning instead of failing the compaction.
+		if (response.stopReason === "length" && reasoning) response = await send(withoutReasoning);
+		// Some models reason whatever they are asked, or without being declared to: then only the model's own output limit,
+		// which upstream asks for from the start, leaves room for the summary.
+		if (response.stopReason === "length" && maxTokens !== undefined && maxTokens < model.maxTokens) {
+			response = await send(uncapped);
+		}
+		return usage && usage !== response.usage ? { ...response, usage } : response;
+	} finally {
+		// No later request has the ID made here: what the request caches keep for it, the whole prompt, would only take room.
+		if (options.sessionId === undefined) clearSessionRequestCaches(sessionId);
 	}
-	const { reasoning: _reasoning, ...withoutReasoning } = requestOptions;
-	const retried = await retryAssistantCall(() => produce(withoutReasoning), retry, requestOptions.signal, callbacks);
-	return { ...retried, usage: combineUsage(response.usage, retried.usage) };
 }
 
 /**
@@ -933,6 +986,8 @@ const MIN_SUMMARY_CHUNK_TOKENS = 1024;
 const MIN_SUMMARY_SPLIT_TOKENS = 8192;
 /** Most requests a split summary makes. Older history beyond them is omitted with a marker. */
 const MAX_SUMMARY_CHUNKS = 12;
+/** Room each request of a split summary has for the markers of omitted and continued text. */
+const SUMMARY_MARKER_CHARS = 200;
 /** Most times a split summary halves its budget because the provider still reports an overflow. */
 const MAX_SUMMARY_BUDGET_HALVINGS = 6;
 
@@ -1035,7 +1090,7 @@ async function foldSummary(
 		const roomChars = roomTokens * 4;
 
 		// Omit the oldest messages that the remaining requests cannot cover.
-		const allowedChars = (MAX_SUMMARY_CHUNKS - requests) * roomChars;
+		const allowedChars = (MAX_SUMMARY_CHUNKS - requests) * (roomChars - SUMMARY_MARKER_CHARS);
 		let keptChars = 0;
 		let keepFrom = pieces.length;
 		while (keepFrom > 0 && keptChars + pieces[keepFrom - 1].length + 2 <= allowedChars) {
@@ -1191,12 +1246,13 @@ function findProjectedCutPoint(
 		);
 	if (isRecoveryOmissionSuffix) cutIndex++;
 
+	// Decided by the first kept message, not by the metadata before it that the cut includes next.
+	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
 		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
 		cutIndex--;
 	}
-	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
 	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, cutIndex, startIndex);
 	return {
 		firstKeptEntryIndex: cutIndex,
@@ -1208,6 +1264,7 @@ function findProjectedCutPoint(
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	keepsLaterSystemMessages = false,
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -1230,7 +1287,7 @@ export function prepareCompaction(
 		boundaryStart = prevCompactionIndex + 1;
 	}
 	const boundaryEnd = projectedEntries.length;
-	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries, keepsLaterSystemMessages).tokens;
 	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
@@ -1253,11 +1310,7 @@ export function prepareCompaction(
 	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
 
 	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
-		}
-	}
+	if (cutPoint.isSplitTurn) extractFileOpsFromMessages(turnPrefixMessages, fileOps);
 
 	return {
 		firstKeptEntryId,

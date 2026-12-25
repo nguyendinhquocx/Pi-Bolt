@@ -23,7 +23,7 @@ import type {
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
-import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
+import { providerHeadersToRecord, reportResponse } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { parseToolCallArguments } from "../utils/json-parse.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
@@ -37,7 +37,7 @@ import {
 	getInitialSystemMessage,
 	withoutInitialSystemMessage,
 } from "../utils/transcript.ts";
-import { getJsonSchemaToolParameters } from "./constrained-sampling.ts";
+import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
 import { classifyGoogleInteractionsError } from "./google-interactions-errors.ts";
 import { type ResolvedGoogleThinkingLevel, resolveGoogleThinkingLevel } from "./google-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
@@ -146,7 +146,7 @@ export const stream: StreamFunction<"google-interactions", GoogleInteractionsOpt
 					} finally {
 						clearTimeout(timer);
 					}
-					await options?.onResponse?.({ status: res.status, headers: headersToRecord(res.headers) }, model);
+					if (options?.onResponse) await reportResponse(options.onResponse, res, model);
 					if (!res.ok) {
 						const { status, headers } = res;
 						const error = classifyGoogleInteractionsError({
@@ -184,6 +184,7 @@ export const stream: StreamFunction<"google-interactions", GoogleInteractionsOpt
 			const reason = mapStatus(converter.status);
 			if (reason === "error") throw new Error(`Interaction ended with status ${converter.status}`);
 			output.stopReason = reason;
+			if (reason !== "length") converter.finishOpenToolCalls();
 
 			eventStream.push({ type: "done", reason, message: output });
 			eventStream.end();
@@ -238,7 +239,8 @@ function buildRequest(
 				type: "function",
 				name: tool.name,
 				description: tool.description,
-				parameters: getJsonSchemaToolParameters(tool, false),
+				// Strict tools are not supported here: a tool that requires them fails the request.
+				parameters: getJsonSchemaToolParameters(tool, resolveJsonSchemaStrictSampling(tool, false)),
 			})),
 		}),
 		...(Object.keys(generationConfig).length > 0 && { generation_config: generationConfig }),
@@ -425,6 +427,11 @@ class StepConverter {
 		}
 	}
 
+	/** Reads the whole input of the tool calls the stream did not stop: input that was cut off is then reported, not run. */
+	finishOpenToolCalls(): void {
+		for (const index of [...this.toolArguments.keys()]) this.stop(index);
+	}
+
 	private setUsage(usage: Interactions.Usage): void {
 		const cached = usage.total_cached_tokens ?? 0;
 		const thought = usage.total_thought_tokens ?? 0;
@@ -451,19 +458,47 @@ function mapStatus(status: string): Extract<StopReason, "stop" | "toolUse" | "le
 	}
 }
 
+/** How long to wait for the end of the response after its last event: some proxies keep the connection open. */
+const END_TIMEOUT_MS = 1_000;
+
 async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
 	const reader = body.getReader();
 	const sse = new SseDecoder({ captureRaw: false });
+	let finished = false;
+	let sawLastEvent = false;
 	try {
 		while (true) {
 			const { done, value } = await reader.read();
+			finished = done;
 			for (const { data } of done ? sse.end() : sse.push(value)) {
 				// Google sends `[DONE]` after `interaction.completed`.
-				if (data && data !== "[DONE]") yield JSON.parse(data) as SseEvent;
+				if (!data || data === "[DONE]") continue;
+				const event = JSON.parse(data) as SseEvent;
+				sawLastEvent = event.event_type === "interaction.completed" || event.event_type === "error";
+				yield event;
 			}
 			if (done) break;
 		}
 	} finally {
+		if (finished) reader.releaseLock();
+		else void closeBody(reader, sawLastEvent ? END_TIMEOUT_MS : 0);
+	}
+}
+
+/**
+ * Reads what is left of a response, so that its connection can be used again, and cancels it when it does not end
+ * within `timeoutMs`. Nothing waits for this.
+ */
+async function closeBody(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs: number): Promise<void> {
+	const cancel = () => void reader.cancel().catch(() => {});
+	const timer = timeoutMs > 0 ? setTimeout(cancel, timeoutMs) : undefined;
+	if (timer === undefined) cancel();
+	try {
+		while (!(await reader.read()).done);
+	} catch {
+		// The response failed or was aborted: there is nothing left to close.
+	} finally {
+		clearTimeout(timer);
 		reader.releaseLock();
 	}
 }

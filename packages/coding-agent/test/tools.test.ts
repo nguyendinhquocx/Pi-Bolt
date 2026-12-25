@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { stripVTControlCharacters } from "node:util";
 import type { TUI } from "@earendil-works/pi-tui";
 import { applyPatch } from "diff";
@@ -166,6 +167,18 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("[90 more lines in file. Use offset=11 to continue.]");
 		});
 
+		// earendil-works/pi#10380
+		it("should tell where to continue after a negative or fractional limit", async () => {
+			const testFile = join(testDir, "odd-limit-test.txt");
+			writeFileSync(testFile, Array.from({ length: 100 }, (_, i) => `Line ${i + 1}`).join("\n"));
+			const read = async (offset: number | undefined, limit: number): Promise<string> =>
+				getTextOutput(await readTool.execute("id", { path: testFile, offset, limit }));
+
+			expect(await read(undefined, -90)).toBe("Line 1\n\n[99 more lines in file. Use offset=2 to continue.]");
+			expect(await read(5, 2.5)).toBe("Line 5\nLine 6\n\n[94 more lines in file. Use offset=7 to continue.]");
+			expect(await read(5.5, 1)).toBe("Line 5\n\n[95 more lines in file. Use offset=6 to continue.]");
+		});
+
 		it("should handle offset + limit together", async () => {
 			const testFile = join(testDir, "offset-limit-test.txt");
 			const lines = Array.from({ length: 100 }, (_, i) => `Line ${i + 1}`);
@@ -328,6 +341,29 @@ describe("Coding Agent Tools", () => {
 			const result = await writeTool.execute("test-call-4", { path: testFile, content });
 
 			expect(getTextOutput(result)).toContain("Successfully wrote");
+		});
+
+		it("refuses a path that ends with a slash, and leaves a file of that name as it is", async () => {
+			const testFile = join(testDir, "notes.txt");
+			writeFileSync(testFile, "original");
+
+			for (const path of [`${testFile}/`, `${testFile}/.`, `${join(testDir, "new")}/`]) {
+				await expect(writeTool.execute("test-call-slash", { path, content: "other" })).rejects.toThrow(
+					"names a folder",
+				);
+			}
+			expect(readFileSync(testFile, "utf-8")).toBe("original");
+			expect(existsSync(join(testDir, "new"))).toBe(false);
+		});
+
+		it.skipIf(process.platform === "win32")("writes where a `..` after a link leads", async () => {
+			mkdirSync(join(testDir, "release", "src"), { recursive: true });
+			symlinkSync("release/src", join(testDir, "current"));
+			writeFileSync(join(testDir, "notes.txt"), "unrelated");
+
+			await createWriteTool(testDir).execute("test-call-parent", { path: "current/../notes.txt", content: "new" });
+			expect(readFileSync(join(testDir, "release", "notes.txt"), "utf-8")).toBe("new");
+			expect(readFileSync(join(testDir, "notes.txt"), "utf-8")).toBe("unrelated");
 		});
 	});
 
@@ -833,6 +869,24 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("line 4999");
 		});
 
+		it("keeps the whole output when a progress update throws", async () => {
+			const operations: BashOperations = {
+				exec: async (_command, _cwd, { onData }) => {
+					onData(Buffer.from("before\n"));
+					onData(Buffer.from("after\n"));
+					return { exitCode: 0 };
+				},
+			};
+			const bash = createBashTool(testDir, { operations });
+			let updates = 0;
+			const result = await bash.execute("test-call-throwing-update", { command: "two" }, undefined, (update) => {
+				updates++;
+				if (update.content.length > 0) throw new Error("no more updates");
+			});
+			expect(getTextOutput(result)).toBe("before\nafter\n");
+			expect(updates).toBe(2);
+		});
+
 		it("should not count a trailing newline as an extra truncated bash output line", async () => {
 			const operations: BashOperations = {
 				exec: async (_command, _cwd, { onData }) => {
@@ -873,6 +927,24 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.truncation?.lastLinePartial).toBe(true);
 			expect(output).toContain("yyyyEND");
 			expect(output).toMatch(/\[Showing last 50\.0KB of line 2 /);
+		});
+
+		// earendil-works/pi#10015: the notice called such a line 0B long.
+		it("should give the length of an over-long last line only when it is known", async () => {
+			const run = async (output: string): Promise<string> => {
+				const operations: BashOperations = {
+					exec: async (_command, _cwd, { onData }) => {
+						onData(Buffer.from(output));
+						return { exitCode: 0 };
+					},
+				};
+				return getTextOutput(await createBashTool(testDir, { operations }).execute("id", { command: "long-line" }));
+			};
+			expect(await run(`${"a".repeat(60_000)}\n`)).toContain("[Showing last 50.0KB of line 1 (line is 58.6KB). ");
+			expect(await run(`x\n${"a".repeat(60_000)}`)).toContain("[Showing last 50.0KB of line 2 (line is 58.6KB). ");
+			expect(await run(`x\n${"a".repeat(60_000)}\n`)).toContain(
+				"[Showing last 50.0KB of line 2 (line is over 50.0KB). ",
+			);
 		});
 
 		// #12350: an over-long line followed by a blank line returned "(no output)".
@@ -1578,6 +1650,39 @@ describe("Coding Agent Tools", () => {
 			const result = await lsTool.execute("test-call-ls-exact-limit", { path: testDir, limit: 3 });
 			expect(getTextOutput(result)).toBe("a.txt\nb.txt\nc.txt");
 			expect(result.details).toBeUndefined();
+		});
+
+		it("asks about no more entries once aborted, and leaves no listener after a failure", async () => {
+			const controller = new AbortController();
+			const { promise: answer, resolve: answerAll } = Promise.withResolvers<void>();
+			let asked = 0;
+			let read = 0;
+			const tool = createLsTool(testDir, {
+				operations: {
+					exists: () => true,
+					readdir: () => Array.from({ length: 128 }, (_, i) => `file${i}`),
+					stat: (path) => {
+						if (path === testDir) return { isDirectory: () => true };
+						if (++asked === 32) controller.abort();
+						return answer.then(() => ({
+							isDirectory: () => {
+								read++;
+								return false;
+							},
+						}));
+					},
+				},
+			});
+			await expect(tool.execute("test-call-ls-abort", {}, controller.signal)).rejects.toThrow("Operation aborted");
+			answerAll();
+			await vi.waitFor(() => expect(read).toBe(32));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(asked).toBe(32);
+
+			const { signal } = new AbortController();
+			const missing = join(testDir, "missing");
+			await expect(lsTool.execute("test-call-ls-missing", { path: missing }, signal)).rejects.toThrow("not found");
+			expect(getEventListeners(signal, "abort")).toHaveLength(0);
 		});
 	});
 });
@@ -2364,6 +2469,16 @@ describe("edit tool fuzzy matching", () => {
 		rmSync(testDir, { recursive: true, force: true });
 	});
 
+	it("edits by a near match in a file whose last line is only spaces", async () => {
+		const testFile = join(testDir, "spaces-at-end.txt");
+		writeFileSync(testFile, "const a = \u2018x\u2019;\nfoo();\n  ");
+		await editTool.execute("test-fuzzy-end", {
+			path: testFile,
+			edits: [{ oldText: "const a = 'x';", newText: "const a = 'y';" }],
+		});
+		expect(readFileSync(testFile, "utf-8")).toBe("const a = 'y';\nfoo();\n  ");
+	});
+
 	it("should match text with trailing whitespace stripped", async () => {
 		const testFile = join(testDir, "trailing-ws.txt");
 		// File has trailing spaces on lines
@@ -2510,6 +2625,27 @@ describe("edit tool fuzzy matching", () => {
 				edits: [{ oldText: "hello world", newText: "replaced" }],
 			}),
 		).rejects.toThrow(/Found 2 occurrences/);
+	});
+
+	it("counts an exact match that a combining accent follows", async () => {
+		const testFile = join(testDir, "accent.txt");
+		const content = "cafe\u0301\ncafe\nit\u2019s\n";
+		writeFileSync(testFile, content);
+		const cafe = { oldText: "cafe", newText: "shop" };
+
+		// (The second also with an edit that needs a near match.)
+		for (const edits of [[cafe], [cafe, { oldText: "it's", newText: "is" }]]) {
+			await expect(editTool.execute("test-fuzzy-accent", { path: testFile, edits })).rejects.toThrow(
+				/Found 2 occurrences/,
+			);
+		}
+		expect(readFileSync(testFile, "utf-8")).toBe(content);
+
+		await editTool.execute("test-fuzzy-accent", {
+			path: testFile,
+			edits: [{ oldText: "\ncafe\n", newText: "\nshop\n" }],
+		});
+		expect(readFileSync(testFile, "utf-8")).toBe("cafe\u0301\nshop\nit\u2019s\n");
 	});
 
 	it("should support fuzzy matching in multi-edit mode", async () => {

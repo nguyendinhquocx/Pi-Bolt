@@ -1,6 +1,7 @@
-import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readlink, realpath, stat } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { getPathComparisonKey } from "../../utils/paths.ts";
+import { followPath } from "./path-utils.ts";
 
 const fileMutationQueues = new Map<string, Promise<void>>();
 let registrationQueue = Promise.resolve();
@@ -23,29 +24,56 @@ function isMissingPathError(error: unknown): boolean {
 	);
 }
 
-// Platform casing too: a file that does not exist yet has no real path, so on
-// Windows `a.txt` and `A.txt` would otherwise get separate queues for one file.
-async function getMutationQueueKey(filePath: string): Promise<string> {
+/**
+ * The queues of one file: its real path, and what else its other names share. Platform casing too: a file that does not
+ * exist yet has no real path, so on Windows `a.txt` and `A.txt` would otherwise get separate queues for one file.
+ */
+async function getPathQueueKeys(filePath: string): Promise<string[]> {
 	const resolvedPath = resolve(filePath);
 	try {
-		return getPathComparisonKey(await realpath(resolvedPath));
+		const key = getPathComparisonKey(await realpath(resolvedPath));
+		const { nlink, dev, ino } = await stat(resolvedPath, { bigint: true });
+		return nlink > 1n ? [key, `${dev}:${ino}`] : [key]; // (Hard links: each name is a real path of its own.)
 	} catch (error) {
 		if (isMissingPathError(error)) {
-			return getPathComparisonKey(resolvedPath);
+			const key = getPathComparisonKey(await realPlaceOfMissing(resolvedPath));
+			return process.platform === "darwin" ? [key, key.toLowerCase()] : [key];
 		}
 		throw error;
 	}
 }
 
+/**
+ * Where `missing` will be once it is created: in the real path of its closest folder, so its queue stays the same then. A
+ * link whose target does not exist yet is followed there: writing through it creates the target.
+ */
+async function realPlaceOfMissing(missing: string, linksLeft = 40): Promise<string> {
+	for (let folder = dirname(missing); folder !== dirname(folder); folder = dirname(folder)) {
+		let real: string;
+		try {
+			real = await realpath(folder);
+		} catch (error) {
+			if (!isMissingPathError(error)) break;
+			continue;
+		}
+		const [name, ...below] = relative(folder, missing).split(sep);
+		const place = join(real, name);
+		const target = linksLeft > 0 ? await readlink(place).catch(() => undefined) : undefined;
+		if (target === undefined) return join(place, ...below);
+		return realPlaceOfMissing(join(followPath(target, real), ...below), linksLeft - 1);
+	}
+	return missing;
+}
+
 /** The queues of `filePaths` (see withFileMutationQueues): only the first, the path as written, must resolve. */
 async function getMutationQueueKeys(filePaths: readonly string[]): Promise<readonly string[]> {
 	const [written, ...others] = filePaths;
-	if (others.length === 0) return [await getMutationQueueKey(written)];
-	return [...new Set(await Promise.all([getMutationQueueKey(written), ...others.map(getLenientQueueKey)]))];
+	const keys = await Promise.all([getPathQueueKeys(written), ...others.map(getLenientQueueKeys)]);
+	return [...new Set(keys.flat())];
 }
 
-function getLenientQueueKey(filePath: string): Promise<string> {
-	return getMutationQueueKey(filePath).catch(() => getPathComparisonKey(resolve(filePath)));
+function getLenientQueueKeys(filePath: string): Promise<string[]> {
+	return getPathQueueKeys(filePath).catch(() => [getPathComparisonKey(resolve(filePath))]);
 }
 
 /**
@@ -95,7 +123,7 @@ export async function withFileMutationQueues<T>(filePaths: readonly string[], fn
 				const single = activeSingle;
 				single.promoted = true;
 				// (Leniently: a path of the running mutation that does not resolve must not fail the newcomer.)
-				for (const prevKey of new Set(await Promise.all(single.filePaths.map(getLenientQueueKey)))) {
+				for (const prevKey of new Set((await Promise.all(single.filePaths.map(getLenientQueueKeys))).flat())) {
 					const prevCurrent = fileMutationQueues.get(prevKey);
 					const prevChain = prevCurrent ? prevCurrent.then(() => single.done) : single.done.then(() => {});
 					fileMutationQueues.set(prevKey, prevChain);

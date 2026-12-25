@@ -5,7 +5,8 @@ import { basename, dirname, join } from "path";
 import { fuzzyFilter } from "./fuzzy.ts";
 import { autocompleteBoundaryRegex, autocompleteSeparatorRegex } from "./utils.ts";
 
-const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
+const WORD_DELIMITERS = new Set([" ", "\t", '"', "'"]);
+const PATH_DELIMITERS = new Set([...WORD_DELIMITERS, "="]);
 const tokenStartRegex = new RegExp(`${autocompleteBoundaryRegex.source}$`, "u");
 // Opening wrappers that may precede a path in prose, mapped to their closing counterpart.
 const PATH_WRAPPERS: Record<string, string> = { "(": ")", "[": "]", "{": "}", "<": ">", "`": "`" };
@@ -43,12 +44,12 @@ function buildFdPathQuery(query: string): string {
 	return pattern;
 }
 
-function findLastDelimiter(text: string): number {
+function findLastDelimiter(text: string, delimiters = PATH_DELIMITERS): number {
 	let lastDelimiter = -1;
 	let index = 0;
 	for (const character of text) {
 		index += character.length;
-		if (PATH_DELIMITERS.has(character) || autocompleteSeparatorRegex.test(character)) {
+		if (delimiters.has(character) || autocompleteSeparatorRegex.test(character)) {
 			lastDelimiter = index - 1;
 		}
 	}
@@ -358,7 +359,7 @@ interface FdMatchList {
 
 /**
  * Whether fd's pattern for `query` is plain text the in-process filter matches exactly as fd does: no regex syntax but
- * `.` (any character), no leading `-` (fd would read it as an option), no path separator (`--full-path`), and no
+ * `.` (which is escaped for fd too), no leading `-` (fd would read it as an option), no path separator (`--full-path`), and no
  * surrogate code units (the pattern goes to fd as UTF-8).
  */
 export function isPlainFdQuery(query: string): boolean {
@@ -366,13 +367,13 @@ export function isPlainFdQuery(query: string): boolean {
 }
 
 /**
- * A test of an entry's name against a plain query (isPlainFdQuery()), with fd's semantics: the pattern is a regex
- * searched in the file name, `.` matches any character (fd sets dot_matches_new_line), and the search ignores case
- * (Unicode simple case folding) unless the pattern has an uppercase character (fd's smart case).
+ * A test of an entry's name against a plain query (isPlainFdQuery()), as fd tests it with buildFdPathQuery()'s pattern:
+ * the query's text is searched in the file name, ignoring case (Unicode simple case folding) unless it has an uppercase
+ * character (fd's smart case).
  */
 export function createFdNameMatcher(query: string): (entry: { name: string }) => boolean {
 	if (query === "") return () => true;
-	const regex = new RegExp(query, /\p{Uppercase}/u.test(query) ? "su" : "isu");
+	const regex = new RegExp(escapeRegex(query), /\p{Uppercase}/u.test(query) ? "u" : "iu");
 	return (entry) => regex.test(entry.name);
 }
 
@@ -449,6 +450,16 @@ class FdFolderIndex {
 			return;
 		}
 		this.sessionGeneration = this.build();
+	}
+
+	/** Whether the listing this completion uses is older than FD_INDEX_STALE_MS. */
+	get isStale(): boolean {
+		const listing = this.listing;
+		return (
+			listing !== undefined &&
+			listing.generation >= this.sessionGeneration &&
+			Date.now() - listing.walkedAt > FD_INDEX_STALE_MS
+		);
 	}
 
 	/** Stop the walk that is running, if any (a newer completion does not use it); its fd process is killed. */
@@ -599,6 +610,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	/** The folder and @ token of the last @ completion request (a different one starts a new completion). */
 	private fdSessionKey: string | undefined;
 	private fdSessionIndex: FdFolderIndex | undefined;
+	/** The query of the last @ completion request. */
+	private fdSessionQuery = "";
 
 	constructor(commands: (SlashCommand | AutocompleteItem)[] = [], basePath: string, fdPath: string | null = null) {
 		this.commands = commands;
@@ -725,6 +738,9 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const adjustedAfterCursor =
 			isQuotedPrefix && hasTrailingQuoteInItem && hasLeadingQuoteAfterCursor ? afterCursor.slice(1) : afterCursor;
 
+		// (An extension's item may lack its label, which the list then shows as its value.)
+		const label = item.label || item.value;
+
 		// Check if we're completing a slash command (prefix starts with "/" but NOT a file path)
 		// Slash commands are at the start of the line and don't contain path separators after the first /
 		const isSlashCommand = prefix.startsWith("/") && beforePrefix.trim() === "" && !prefix.slice(1).includes("/");
@@ -745,7 +761,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		if (prefix.startsWith("@")) {
 			// This is a file attachment completion
 			// Don't add space after directories so user can continue autocompleting
-			const isDirectory = item.label.endsWith("/");
+			const isDirectory = label.endsWith("/");
 			const suffix = isDirectory ? "" : " ";
 			const newLine = `${beforePrefix + item.value}${suffix}${adjustedAfterCursor}`;
 			const newLines = [...lines];
@@ -769,7 +785,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const newLines = [...lines];
 			newLines[cursorLine] = newLine;
 
-			const isDirectory = item.label.endsWith("/");
+			const isDirectory = label.endsWith("/");
 			const hasTrailingQuote = item.value.endsWith('"');
 			const cursorOffset = isDirectory && hasTrailingQuote ? item.value.length - 1 : item.value.length;
 
@@ -785,7 +801,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const newLines = [...lines];
 		newLines[cursorLine] = newLine;
 
-		const isDirectory = item.label.endsWith("/");
+		const isDirectory = label.endsWith("/");
 		const hasTrailingQuote = item.value.endsWith('"');
 		const cursorOffset = isDirectory && hasTrailingQuote ? item.value.length - 1 : item.value.length;
 
@@ -796,6 +812,25 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		};
 	}
 
+	/**
+	 * The unquoted path at the end of `text`. It starts after the last delimiter, and `=` is one (`--file=src/`), but a
+	 * folder's name can have it too: inside an existing folder such as `year=2026/`, the path starts with that folder.
+	 */
+	private extractPathToken(text: string): string {
+		const start = findLastDelimiter(text) + 1;
+		if (text[start - 1] === "=") {
+			const lastSlash = toDisplayPath(text).lastIndexOf("/");
+			let from = findLastDelimiter(text, WORD_DELIMITERS) + 1;
+			for (let equals = text.indexOf("=", from); equals !== -1 && equals < lastSlash; ) {
+				const token = stripLeadingWrappers(text.slice(from));
+				if (this.resolveScopedFuzzyQuery(parsePathPrefix(token).rawPrefix)) return token;
+				from = equals + 1;
+				equals = text.indexOf("=", from);
+			}
+		}
+		return stripLeadingWrappers(text.slice(start));
+	}
+
 	// Extract @ prefix for fuzzy file suggestions
 	private extractAtPrefix(text: string): string | null {
 		const quotedPrefix = extractQuotedPrefix(text);
@@ -803,9 +838,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			return quotedPrefix;
 		}
 
-		const lastDelimiterIndex = findLastDelimiter(text);
-		const token = stripLeadingWrappers(lastDelimiterIndex === -1 ? text : text.slice(lastDelimiterIndex + 1));
-
+		const token = this.extractPathToken(text);
 		if (token.startsWith("@")) {
 			return token;
 		}
@@ -820,8 +853,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			return quotedPrefix;
 		}
 
-		const lastDelimiterIndex = findLastDelimiter(text);
-		const pathPrefix = stripLeadingWrappers(lastDelimiterIndex === -1 ? text : text.slice(lastDelimiterIndex + 1));
+		const pathPrefix = this.extractPathToken(text);
 
 		// For forced extraction (Tab key), always return something
 		if (forceExtract) {
@@ -1125,7 +1157,14 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		this.fdIndexes.set(fdBaseDir, index);
 
 		const sessionKey = `${fdBaseDir}\0${tokenKey}`;
-		if (sessionKey !== this.fdSessionKey) {
+		// The next prompt can have its @ token where the last one had it: a query that does not add to the last one (it may be
+		// the same) starts a new completion too, unless the listing is recent.
+		const goesOn =
+			this.fdSessionQuery !== "" &&
+			fdQuery.length > this.fdSessionQuery.length &&
+			fdQuery.startsWith(this.fdSessionQuery);
+		this.fdSessionQuery = fdQuery;
+		if (sessionKey !== this.fdSessionKey || (!goesOn && index.isStale)) {
 			// The previous completion is over: a walk of another folder still running for it is not needed.
 			if (this.fdSessionIndex !== index) this.fdSessionIndex?.cancelListing();
 			this.fdSessionKey = sessionKey;

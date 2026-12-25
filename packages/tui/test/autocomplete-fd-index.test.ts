@@ -179,7 +179,8 @@ describe("@ completion from an fd listing", { skip: !fdPath }, () => {
 		for (const query of queries) {
 			assert.ok(isPlainFdQuery(query), query);
 			const matches = createFdNameMatcher(query);
-			const expected = query === "" ? fdPaths(root) : fdPaths(root, query);
+			// (The pattern fd gets has the query's dots escaped.)
+			const expected = query === "" ? fdPaths(root) : fdPaths(root, query.replaceAll(".", "\\."));
 			const actual = listing.filter((entry) => matches(entry)).map((entry) => entry.path);
 			assert.deepStrictEqual(actual, expected, JSON.stringify(query));
 		}
@@ -218,6 +219,22 @@ describe("@ completion from an fd listing", { skip: !fdPath }, () => {
 		}
 	});
 
+	test("finds a name with a dot among more names than the cap that differ in that character", async () => {
+		const provider = new CombinedAutocompleteProvider([], root, fdPath);
+		writeFiles(
+			root,
+			Array.from({ length: 1000 }, (_, i) => `photoXjpg-${i}`),
+		);
+		writeFiles(root, ["photo.jpg"]);
+		await suggest(provider, "@");
+		await settle();
+		const items = await suggest(provider, "@photo.jpg");
+		assert.deepStrictEqual(
+			items.map((item) => item.label),
+			["photo.jpg"],
+		);
+	});
+
 	test("suggests what fd gives for quoted @ paths", async () => {
 		const provider = new CombinedAutocompleteProvider([], root, fdPath);
 		for (const query of ["", "docs/my ", "docs/my f", "docs/my fo", "docs/my folder/", "docs/my folder/n"]) {
@@ -254,6 +271,37 @@ describe("@ completion from an fd listing", { skip: !fdPath }, () => {
 		assert.deepStrictEqual(await values("see @newe"), []);
 		await settle();
 		assert.deepStrictEqual(await values("see @newer"), ["@newer.txt"]);
+	});
+
+	test("an @ token in the place of an earlier one sees files added and removed since", async () => {
+		let now = Date.now();
+		mock.method(Date, "now", () => now);
+		const provider = new CombinedAutocompleteProvider([], root, fdPath);
+		const values = async (line: string) => (await suggest(provider, line)).map((item) => item.value);
+		writeFiles(root, ["earlier.txt"]);
+		for (const query of ["@", "@e", "@ea"]) assert.ok((await values(query)).includes("@earlier.txt"), query);
+		await settle();
+		// The next prompt.
+		now += 60_000;
+		writeFiles(root, ["later.txt"]);
+		unlinkSync(join(root, "earlier.txt"));
+		const listed = await values("@");
+		assert.ok(listed.includes("@later.txt") && !listed.includes("@earlier.txt"));
+		await settle();
+		now += 60_000;
+		unlinkSync(join(root, "later.txt"));
+		assert.deepStrictEqual(await values("@lat"), []);
+		// The same query again.
+		await settle();
+		writeFiles(root, ["same-one.txt"]);
+		now += 60_000;
+		assert.deepStrictEqual(await values("@same"), ["@same-one.txt"]);
+		await settle();
+		now += 60_000;
+		unlinkSync(join(root, "same-one.txt"));
+		writeFiles(root, ["same-two.txt"]);
+		assert.deepStrictEqual(await values("@same"), ["@same-two.txt"]);
+		unlinkSync(join(root, "same-two.txt"));
 	});
 
 	test("keeps a listing per folder, and a new provider lists its own folder", async () => {

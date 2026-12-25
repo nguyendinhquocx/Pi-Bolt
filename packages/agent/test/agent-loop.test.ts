@@ -1,9 +1,11 @@
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
+	getCurrentTools,
 	type Message,
 	type Model,
 	type ToolResultMessage,
+	toToolDeclaration,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { arr, obj, str } from "@earendil-works/pi-schema";
@@ -247,6 +249,181 @@ describe("agentLoop with AgentMessage", () => {
 		);
 
 		await stream.result();
+	});
+
+	it("names the model a failed request went to", async () => {
+		const routed = { ...createModel(), id: "routed", provider: "other" };
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			prepareRequest: () => ({ model: routed }),
+		};
+		const failing = () => {
+			throw new Error("connection failed");
+		};
+		const prompt = createUserMessage("test");
+
+		for (const stream of [
+			agentLoop([prompt], { messages: [] }, config, undefined, failing),
+			agentLoopContinue({ messages: [prompt] }, config, undefined, failing),
+		]) {
+			expect((await stream.result()).at(-1)).toMatchObject({
+				stopReason: "error",
+				provider: "other",
+				model: "routed",
+			});
+		}
+	});
+
+	it("declares the tools prepareRequest put in place of others", async () => {
+		const tool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: obj({}),
+			execute: async () => ({ content: [{ type: "text", text: name }], details: {} }),
+		});
+		const declared: string[][] = [];
+		const stream = agentLoop(
+			[createUserMessage("go")],
+			{ messages: [], tools: [tool("old")] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				prepareRequest: async ({ context }) => ({ context: { ...context, tools: [tool("fresh")] } }),
+			},
+			undefined,
+			(_model, llmContext) => {
+				declared.push(getCurrentTools(llmContext.messages).map((entry) => entry.name));
+				const reply = createAssistantMessageEventStream();
+				reply.push({
+					type: "done",
+					reason: "stop",
+					message: createAssistantMessage([{ type: "text", text: "ok" }]),
+				});
+				return reply;
+			},
+		);
+		await stream.result();
+		expect(declared).toEqual([["fresh"]]);
+	});
+
+	it("declares the tool that runs when two have the same name", async () => {
+		const ran: string[] = [];
+		const repeat = (description: string): AgentTool => ({
+			name: "repeat",
+			label: "repeat",
+			description,
+			parameters: obj({}),
+			execute: async () => {
+				ran.push(description);
+				return { content: [{ type: "text", text: description }], details: {} };
+			},
+		});
+		const declared: string[][] = [];
+		const context: AgentContext = { messages: [], tools: [repeat("first"), repeat("second")] };
+		let request = 0;
+		const stream = agentLoop(
+			[createUserMessage("go")],
+			context,
+			{ model: createModel(), convertToLlm: identityConverter },
+			undefined,
+			(_model, llmContext) => {
+				declared.push(getCurrentTools(llmContext.messages).map((tool) => tool.description));
+				const reply = createAssistantMessageEventStream();
+				const message =
+					request++ === 0
+						? createAssistantMessage([{ type: "toolCall", id: "call", name: "repeat", arguments: {} }], "toolUse")
+						: createAssistantMessage([{ type: "text", text: "done" }]);
+				reply.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+				return reply;
+			},
+		);
+		const messages = await stream.result();
+		expect(ran).toEqual(["first"]);
+		expect(declared).toEqual([["first"], ["first"]]);
+		expect(messages.filter((message) => message.role === "system")).toHaveLength(1);
+	});
+
+	it("declares the tools again when a retry replaced a system message in the middle of its list", async () => {
+		const tool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read a file",
+			parameters: obj({}),
+			execute: async () => ({ content: [], details: undefined }),
+		};
+		const context: AgentContext = {
+			messages: [
+				createUserMessage("one"),
+				{ role: "system", content: "", toolsAdded: [toToolDeclaration(tool)], timestamp: 1 },
+				createUserMessage("two"),
+			],
+			tools: [tool],
+		};
+		const send = async (): Promise<string[]> => {
+			let sent: string[] = [];
+			const stream = agentLoopContinue(
+				context,
+				{ model: createModel(), convertToLlm: identityConverter },
+				undefined,
+				(_model, request) => {
+					sent = getCurrentTools(request.messages).map((declared) => declared.name);
+					const reply = createAssistantMessageEventStream();
+					reply.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+					return reply;
+				},
+			);
+			await stream.result();
+			// The reply is added to the list; a retry starts again without it.
+			expect(context.messages.pop()?.role).toBe("assistant");
+			return sent;
+		};
+		expect(await send()).toEqual(["read"]);
+		context.messages[1] = { role: "system", content: "changed", timestamp: 1 };
+		expect(await send()).toEqual(["read"]);
+	});
+
+	it("ends with an error message when the request cannot be started", async () => {
+		const failing = () => {
+			throw new Error("No API key");
+		};
+		const config: AgentLoopConfig = { model: createModel(), convertToLlm: identityConverter };
+		const prompt = createUserMessage("go");
+		const context: AgentContext = { messages: [prompt], tools: [] };
+		for (const stream of [
+			agentLoop([prompt], { messages: [], tools: [] }, config, undefined, failing),
+			agentLoopContinue(context, config, undefined, failing),
+		]) {
+			const types: string[] = [];
+			for await (const event of stream) types.push(event.type);
+			expect(types.slice(-2)).toEqual(["turn_end", "agent_end"]);
+			expect((await stream.result()).at(-1)).toMatchObject({ stopReason: "error", errorMessage: "No API key" });
+		}
+	});
+
+	it("keeps the streaming reply out of the context its stream function reads", async () => {
+		const read: string[][] = [];
+		const stream = agentLoop(
+			[createUserMessage("hi")],
+			{ messages: [createUserMessage("before")], tools: [] },
+			{ model: createModel(), convertToLlm: (messages) => messages as Message[] },
+			undefined,
+			(_model, context) => {
+				const reply = createAssistantMessageEventStream();
+				const message = createAssistantMessage([{ type: "text", text: "a" }]);
+				void (async () => {
+					reply.push({ type: "start", partial: message });
+					await new Promise((resolve) => setTimeout(resolve, 1));
+					// A provider that builds its request after the first event, for example once a token is refreshed.
+					read.push(context.messages.map((entry) => entry.role));
+					reply.push({ type: "done", reason: "stop", message });
+				})();
+				return reply;
+			},
+		);
+		await stream.result();
+		expect(read).toEqual([["user", "user"]]);
 	});
 
 	it("should handle custom message types via convertToLlm", async () => {
@@ -2426,6 +2603,36 @@ describe("runToolCall", () => {
 		expect(hookCalls).toEqual(["before a", "after a", "before c", "before e", "after e"]);
 	});
 
+	it("does not run a tool when the caller cancels while the call is prepared", async () => {
+		let ran = false;
+		const tool: AgentTool = {
+			name: "record",
+			label: "record",
+			description: "Record",
+			parameters: obj({}),
+			execute: async () => {
+				ran = true;
+				return { content: [{ type: "text", text: "recorded" }], details: {} };
+			},
+		};
+		const controller = new AbortController();
+		const outcome = runToolCall(
+			{ type: "toolCall", id: "call", name: "record", arguments: {} },
+			{
+				tools: [tool],
+				assistantMessage: createAssistantMessage([], "toolUse"),
+				context: { messages: [], tools: [tool] },
+				signal: controller.signal,
+			},
+		);
+		controller.abort();
+		expect(await outcome).toMatchObject({
+			isError: true,
+			result: { content: [{ type: "text", text: "Operation aborted" }] },
+		});
+		expect(ran).toBe(false);
+	});
+
 	it("answers a call of a tool it does not have with missingToolError's text, else not found", async () => {
 		const options = {
 			tools: [echo],
@@ -2442,6 +2649,69 @@ describe("runToolCall", () => {
 			result: { content: [{ type: "text", text: "Tool missing not found" }] },
 			isError: true,
 		});
+	});
+
+	it("answers the call and runs the others of its message when missingToolError fails", async () => {
+		const ended: string[] = [];
+		const stream = agentLoop(
+			[createUserMessage("go")],
+			{ messages: [], tools: [echo] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				finishTurn: () => ({ action: "end" }),
+				missingToolError: () => {
+					throw new Error("no text");
+				},
+			},
+			undefined,
+			() => {
+				const reply = createAssistantMessageEventStream();
+				const message = createAssistantMessage(
+					[call("a", "echo", { value: "hello" }), call("b", "missing", {})],
+					"toolUse",
+				);
+				reply.push({ type: "done", reason: "toolUse", message });
+				return reply;
+			},
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") ended.push(event.toolCallId);
+		}
+		expect(ended.sort()).toEqual(["a", "b"]);
+		const results = (await stream.result()).filter((message) => message.role === "toolResult");
+		expect(results.map((result) => result.content)).toEqual([
+			[{ type: "text", text: "hello" }],
+			[{ type: "text", text: "Tool missing not found" }],
+		]);
+	});
+
+	it("reports the error flag afterToolCall decided in the result too", async () => {
+		const tool = (isError?: boolean): AgentTool => ({
+			...echo,
+			execute: async () => ({ content: [{ type: "text", text: "raw" }], details: {}, isError }),
+		});
+		const run = (isError: boolean | undefined, decided: boolean) =>
+			runToolCall(call("flag", "echo", { value: "x" }), {
+				tools: [tool(isError)],
+				assistantMessage: createAssistantMessage([]),
+				context: { messages: [], tools: [] },
+				afterToolCall: async () => ({ isError: decided }),
+			});
+
+		expect(await run(true, false)).toMatchObject({ isError: false, result: { isError: false } });
+		expect(await run(undefined, true)).toMatchObject({ isError: true, result: { isError: true } });
+	});
+
+	it("lets afterToolCall take details and structured content out with null", async () => {
+		const outcome = await runToolCall(call("x", "echo", { value: "original" }), {
+			tools: [echo],
+			assistantMessage,
+			context: { messages: [] },
+			afterToolCall: async () => ({ details: null, structuredContent: null }),
+		});
+		expect(outcome.result.details).toBeNull();
+		expect(outcome.result.structuredContent).toBeNull();
 	});
 
 	it("lets afterToolCall replace structured content and drops it when only content is replaced", async () => {

@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "os";
 import { join } from "path";
 import { createInterface } from "readline";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type SessionInfo, SessionManager } from "../../src/core/session-manager.ts";
 
 const INDEX_FILE = ".session-index.json";
@@ -44,7 +44,8 @@ async function referenceSessionInfo(filePath: string): Promise<SessionInfo | nul
 				header = entry;
 				continue;
 			}
-			if (entry.type === "session_info") name = entry.name?.trim() || undefined;
+			// (0.9.5 left out a session with a name that is no text; it is listed without the name.)
+			if (entry.type === "session_info") name = (typeof entry.name === "string" && entry.name.trim()) || undefined;
 			if (entry.type !== "message") continue;
 			messageCount++;
 			const message = entry.message;
@@ -295,6 +296,26 @@ describe("session listing", () => {
 		await expectSameAsReference(await SessionManager.list("/work", dir), "/work");
 	});
 
+	it("lists a session with values that Pi does not write", async () => {
+		const header = { type: "session", version: 3, id: "odd", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/work" };
+		const message = (id: string, content: unknown) => ({
+			type: "message",
+			id,
+			parentId: null,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message: { role: "user", content, timestamp: 1 },
+		});
+		const entries = [
+			header,
+			message("a", null),
+			message("b", [null, { type: "text", text: "hello" }]),
+			{ type: "session_info", id: "c", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", name: 5 },
+		];
+		writeFileSync(join(dir, "odd.jsonl"), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+		const [session] = await SessionManager.listAll(dir);
+		expect(session).toMatchObject({ id: "odd", firstMessage: "hello", name: undefined });
+	});
+
 	it("counts a tool result line damaged in its middle, which 0.9.5 skipped", async () => {
 		// Lines that a listing only counts are not parsed, so a line that still starts and ends like an entry is counted.
 		// Pi does not write such lines: it writes whole lines from JSON.stringify, and a write cut short loses the end.
@@ -395,5 +416,19 @@ describe("session listing", () => {
 		const sessions = await SessionManager.list("/work", dir);
 		expect(sessions[0]?.messageCount).toBe(3);
 		await expectSameAsReference(sessions, "/work");
+	});
+
+	it("reads small sessions with small buffers", async () => {
+		writeFileSync(
+			join(dir, "small.jsonl"),
+			'{"type":"session","version":3,"id":"small","timestamp":"2025-01-01T00:00:00Z","cwd":"/work"}\n',
+		);
+		const allocate = vi.spyOn(Buffer, "allocUnsafe");
+		try {
+			expect(await SessionManager.listAll(dir)).toHaveLength(1);
+			expect(Math.max(...allocate.mock.calls.map(([size]) => size))).toBeLessThan(64 * 1024);
+		} finally {
+			allocate.mockRestore();
+		}
 	});
 });
