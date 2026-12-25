@@ -104,9 +104,6 @@ jobs:
         run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: npm is published by hand
-        if: vars.NPM_TRUSTED_PUBLISHING != 'true'
-        run: echo "::warning title=npm::NPM_TRUSTED_PUBLISHING is not true, so this run publishes nothing to npm. Publish $TAG's packages by hand (docs/RELEASING.md)."
       - name: install.sh, install.ps1 and the site
         run: |
           git config user.name "OpenSec"
